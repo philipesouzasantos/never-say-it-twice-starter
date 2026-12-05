@@ -1,0 +1,17 @@
+{
+  "description": "Bloqueia comandos Bash destrutivos (rm -rf).",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/block_rm_rf.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
