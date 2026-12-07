@@ -1,6 +1,6 @@
-"""Testes do memory.py e do redact.py.
+"""Tests for memory.py and redact.py.
 
-Rodar da raiz do repositório:
+Run from the repository root:
     python3 -m unittest discover -s solution/tests -v
 """
 import contextlib
@@ -12,219 +12,219 @@ import sys
 import tempfile
 import unittest
 
-# Deixa importar memory.py e redact.py, que estão em solution/scripts.
+# Make memory.py and redact.py, which live in solution/scripts, importable.
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
 sys.path.insert(0, SCRIPTS)
 
 import memory  # noqa: E402
 from redact import redact  # noqa: E402
 
-# Segredos FALSOS, montados por concatenação: assim o texto deste arquivo
-# não parece um segredo e o ./check da raiz não reprova o próprio teste.
-FAKE_GITHUB = "ghp_" + "A1b2C3d4" * 5          # 40 caracteres depois de ghp_
+# FAKE secrets, built by concatenation: this way the text of this file
+# does not look like a secret and the root ./check does not fail the test itself.
+FAKE_GITHUB = "ghp_" + "A1b2C3d4" * 5          # 40 characters after ghp_
 FAKE_ANTHROPIC = "sk-" + "ant-" + "x" * 30
 FAKE_AWS = "AKIA" + "ABCDEFGHIJKLMNOP"
-FAKE_PASSWORD = "hunter2-" + "naoconte"
-FAKE_URL_PASS = "s3nh4" + "Secreta"
+FAKE_PASSWORD = "hunter2-" + "donottell"
+FAKE_URL_PASS = "s3cr3t" + "Passw0rd"
 FAKE_BEARER = "eyJ" + "abc123" * 5
 FAKE_KEY_BODY = "MIIEow" + "IBAAKCAQEA" * 3
 
 
-class ComPastaTemporaria(unittest.TestCase):
-    """Cada teste ganha um projeto vazio próprio em CLAUDE_PROJECT_DIR."""
+class WithTempProject(unittest.TestCase):
+    """Each test gets its own empty project in CLAUDE_PROJECT_DIR."""
 
     def setUp(self):
-        self.pasta = tempfile.TemporaryDirectory()
-        self.env_antigo = os.environ.get("CLAUDE_PROJECT_DIR")
-        os.environ["CLAUDE_PROJECT_DIR"] = self.pasta.name
-        self.arquivo = os.path.join(
-            self.pasta.name, ".claude", "never-say-it-twice", "rules.jsonl"
+        self.folder = tempfile.TemporaryDirectory()
+        self.old_env = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ["CLAUDE_PROJECT_DIR"] = self.folder.name
+        self.rules_path = os.path.join(
+            self.folder.name, ".claude", "never-say-it-twice", "rules.jsonl"
         )
 
     def tearDown(self):
-        if self.env_antigo is None:
+        if self.old_env is None:
             os.environ.pop("CLAUDE_PROJECT_DIR", None)
         else:
-            os.environ["CLAUDE_PROJECT_DIR"] = self.env_antigo
-        self.pasta.cleanup()
+            os.environ["CLAUDE_PROJECT_DIR"] = self.old_env
+        self.folder.cleanup()
 
-    def rodar(self, *argv):
-        """Chama memory.main() e devolve (código de saída, stdout, stderr)."""
-        saida, erro = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(saida), contextlib.redirect_stderr(erro):
-            codigo = memory.main(list(argv))
-        return codigo, saida.getvalue().strip(), erro.getvalue()
+    def run_cli(self, *argv):
+        """Call memory.main() and return (exit code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = memory.main(list(argv))
+        return code, out.getvalue().strip(), err.getvalue()
 
-    def ler_regras(self):
-        with open(self.arquivo, encoding="utf-8") as arquivo:
-            return [json.loads(linha) for linha in arquivo if linha.strip()]
+    def read_rules(self):
+        with open(self.rules_path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
 
-    def ler_bruto(self):
-        """O arquivo como está no disco, sem interpretar o JSON."""
-        with open(self.arquivo, encoding="utf-8") as arquivo:
-            return arquivo.read()
+    def read_raw(self):
+        """The file as it is on disk, without parsing the JSON."""
+        with open(self.rules_path, encoding="utf-8") as f:
+            return f.read()
 
 
-class TestAdd(ComPastaTemporaria):
+class TestAdd(WithTempProject):
 
-    def test_add_grava_uma_regra_completa(self):
-        codigo, rule_id, _ = self.rodar(
-            "add", "--rule", "Não mexer em src/legacy",
-            "--why", "vai ser reescrito no redesign",
-            "--who", "Ana", "--source", "deixa o legacy quieto até o redesign",
+    def test_add_writes_a_complete_rule(self):
+        code, rule_id, _ = self.run_cli(
+            "add", "--rule", "Do not touch src/legacy",
+            "--why", "it will be rewritten in the redesign",
+            "--who", "Ana", "--source", "leave legacy alone until the redesign",
             "--paths", "src/legacy/**, docs/*.md",
             "--expires", "branch_merged:redesign",
             "--enforce", r"rm\s+src/legacy",
         )
-        self.assertEqual(codigo, 0)
-        regras = self.ler_regras()
-        self.assertEqual(len(regras), 1)
-        regra = regras[0]
-        self.assertEqual(regra["id"], rule_id)
+        self.assertEqual(code, 0)
+        rules = self.read_rules()
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        self.assertEqual(rule["id"], rule_id)
         self.assertTrue(rule_id.startswith("r-"))
-        self.assertEqual(regra["rule"], "Não mexer em src/legacy")
-        self.assertEqual(regra["who"], "Ana")
-        self.assertEqual(regra["paths"], ["src/legacy/**", "docs/*.md"])
-        self.assertEqual(regra["expires"], {"type": "branch_merged", "value": "redesign"})
-        self.assertEqual(regra["enforce"], r"rm\s+src/legacy")
-        self.assertEqual(regra["status"], "active")
-        self.assertEqual(regra["violations"], 0)
-        self.assertTrue(regra["when"].endswith("+00:00"))  # UTC
+        self.assertEqual(rule["rule"], "Do not touch src/legacy")
+        self.assertEqual(rule["who"], "Ana")
+        self.assertEqual(rule["paths"], ["src/legacy/**", "docs/*.md"])
+        self.assertEqual(rule["expires"], {"type": "branch_merged", "value": "redesign"})
+        self.assertEqual(rule["enforce"], r"rm\s+src/legacy")
+        self.assertEqual(rule["status"], "active")
+        self.assertEqual(rule["violations"], 0)
+        self.assertTrue(rule["when"].endswith("+00:00"))  # UTC
 
-    def test_add_sem_paths_e_global_e_who_vazio_usa_git(self):
-        self.rodar("add", "--rule", "r", "--why", "w")
-        regra = self.ler_regras()[0]
-        self.assertEqual(regra["paths"], [])
-        self.assertIsNone(regra["expires"])
-        self.assertIsNone(regra["enforce"])
-        self.assertEqual(regra["who"], memory.git_user_name())
-        self.assertTrue(regra["who"])
+    def test_add_without_paths_is_global_and_empty_who_uses_git(self):
+        self.run_cli("add", "--rule", "r", "--why", "w")
+        rule = self.read_rules()[0]
+        self.assertEqual(rule["paths"], [])
+        self.assertIsNone(rule["expires"])
+        self.assertIsNone(rule["enforce"])
+        self.assertEqual(rule["who"], memory.git_user_name())
+        self.assertTrue(rule["who"])
 
-    def test_add_acrescenta_sem_apagar(self):
-        self.rodar("add", "--rule", "um", "--why", "w")
-        self.rodar("add", "--rule", "dois", "--why", "w")
-        self.assertEqual([r["rule"] for r in self.ler_regras()], ["um", "dois"])
+    def test_add_appends_without_deleting(self):
+        self.run_cli("add", "--rule", "one", "--why", "w")
+        self.run_cli("add", "--rule", "two", "--why", "w")
+        self.assertEqual([r["rule"] for r in self.read_rules()], ["one", "two"])
 
-    def test_expires_invalido_nao_grava(self):
-        for ruim in ("date:2026-13-40", "lua_cheia:sim", "date", "file_missing:"):
-            codigo, _, erro = self.rodar("add", "--rule", "r", "--why", "w", "--expires", ruim)
-            self.assertEqual(codigo, 1, ruim)
-            self.assertIn("erro", erro)
-        self.assertFalse(os.path.exists(self.arquivo))
+    def test_invalid_expires_writes_nothing(self):
+        for bad in ("date:2026-13-40", "full_moon:yes", "date", "file_missing:"):
+            code, _, err = self.run_cli("add", "--rule", "r", "--why", "w", "--expires", bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("error", err)
+        self.assertFalse(os.path.exists(self.rules_path))
 
-    def test_enforce_invalido_nao_grava(self):
-        codigo, _, _ = self.rodar("add", "--rule", "r", "--why", "w", "--enforce", "rm (")
-        self.assertEqual(codigo, 1)
-        self.assertFalse(os.path.exists(self.arquivo))
+    def test_invalid_enforce_writes_nothing(self):
+        code, _, _ = self.run_cli("add", "--rule", "r", "--why", "w", "--enforce", "rm (")
+        self.assertEqual(code, 1)
+        self.assertFalse(os.path.exists(self.rules_path))
 
 
-class TestSupersedeERetire(ComPastaTemporaria):
+class TestSupersedeAndRetire(WithTempProject):
 
-    def test_supersede_marca_a_antiga_e_nao_apaga(self):
-        _, antiga_id, _ = self.rodar("add", "--rule", "usar tabs", "--why", "padrão antigo")
-        codigo, nova_id, _ = self.rodar(
-            "supersede", antiga_id, "--rule", "usar 4 espaços", "--why", "time decidiu"
+    def test_supersede_marks_the_old_rule_and_does_not_delete_it(self):
+        _, old_id, _ = self.run_cli("add", "--rule", "use tabs", "--why", "old standard")
+        code, new_id, _ = self.run_cli(
+            "supersede", old_id, "--rule", "use 4 spaces", "--why", "team decided"
         )
-        self.assertEqual(codigo, 0)
-        regras = {r["id"]: r for r in self.ler_regras()}
-        self.assertEqual(len(regras), 2)  # nada foi apagado
-        self.assertEqual(regras[antiga_id]["status"], "superseded")
-        self.assertEqual(regras[antiga_id]["superseded_by"], nova_id)
-        self.assertEqual(regras[antiga_id]["rule"], "usar tabs")
-        self.assertEqual(regras[nova_id]["status"], "active")
-        self.assertEqual(regras[nova_id]["supersedes"], antiga_id)
+        self.assertEqual(code, 0)
+        rules = {r["id"]: r for r in self.read_rules()}
+        self.assertEqual(len(rules), 2)  # nothing was deleted
+        self.assertEqual(rules[old_id]["status"], "superseded")
+        self.assertEqual(rules[old_id]["superseded_by"], new_id)
+        self.assertEqual(rules[old_id]["rule"], "use tabs")
+        self.assertEqual(rules[new_id]["status"], "active")
+        self.assertEqual(rules[new_id]["supersedes"], old_id)
 
-    def test_supersede_de_id_inexistente_falha(self):
-        self.rodar("add", "--rule", "r", "--why", "w")
-        codigo, _, erro = self.rodar("supersede", "r-naoexiste", "--rule", "x", "--why", "y")
-        self.assertEqual(codigo, 1)
-        self.assertIn("r-naoexiste", erro)
-        self.assertEqual(len(self.ler_regras()), 1)
+    def test_supersede_of_missing_id_fails(self):
+        self.run_cli("add", "--rule", "r", "--why", "w")
+        code, _, err = self.run_cli("supersede", "r-missing", "--rule", "x", "--why", "y")
+        self.assertEqual(code, 1)
+        self.assertIn("r-missing", err)
+        self.assertEqual(len(self.read_rules()), 1)
 
-    def test_supersede_de_regra_ja_trocada_falha(self):
-        _, antiga_id, _ = self.rodar("add", "--rule", "r", "--why", "w")
-        self.rodar("supersede", antiga_id, "--rule", "r2", "--why", "w")
-        codigo, _, _ = self.rodar("supersede", antiga_id, "--rule", "r3", "--why", "w")
-        self.assertEqual(codigo, 1)
+    def test_supersede_of_already_superseded_rule_fails(self):
+        _, old_id, _ = self.run_cli("add", "--rule", "r", "--why", "w")
+        self.run_cli("supersede", old_id, "--rule", "r2", "--why", "w")
+        code, _, _ = self.run_cli("supersede", old_id, "--rule", "r3", "--why", "w")
+        self.assertEqual(code, 1)
 
-    def test_retire_guarda_motivo(self):
-        _, rule_id, _ = self.rodar("add", "--rule", "r", "--why", "w")
-        codigo, _, _ = self.rodar("retire", rule_id, "--reason", "o redesign foi lançado")
-        self.assertEqual(codigo, 0)
-        regra = self.ler_regras()[0]
-        self.assertEqual(regra["status"], "retired")
-        self.assertEqual(regra["retired_reason"], "o redesign foi lançado")
-        self.assertIn("retired_at", regra)
+    def test_retire_records_reason(self):
+        _, rule_id, _ = self.run_cli("add", "--rule", "r", "--why", "w")
+        code, _, _ = self.run_cli("retire", rule_id, "--reason", "the redesign shipped")
+        self.assertEqual(code, 0)
+        rule = self.read_rules()[0]
+        self.assertEqual(rule["status"], "retired")
+        self.assertEqual(rule["retired_reason"], "the redesign shipped")
+        self.assertIn("retired_at", rule)
 
-    def test_list_mostra_so_ativas_e_all_mostra_todas(self):
-        _, um, _ = self.rodar("add", "--rule", "regra um", "--why", "w")
-        self.rodar("add", "--rule", "regra dois", "--why", "w")
-        self.rodar("retire", um, "--reason", "acabou")
-        _, saida, _ = self.rodar("list")
-        self.assertNotIn("regra um", saida)
-        self.assertIn("regra dois", saida)
-        _, saida, _ = self.rodar("list", "--all")
-        self.assertIn("regra um", saida)
-        self.assertIn("retired", saida)
+    def test_list_shows_only_active_and_all_shows_every_rule(self):
+        _, first, _ = self.run_cli("add", "--rule", "rule one", "--why", "w")
+        self.run_cli("add", "--rule", "rule two", "--why", "w")
+        self.run_cli("retire", first, "--reason", "done")
+        _, out, _ = self.run_cli("list")
+        self.assertNotIn("rule one", out)
+        self.assertIn("rule two", out)
+        _, out, _ = self.run_cli("list", "--all")
+        self.assertIn("rule one", out)
+        self.assertIn("retired", out)
 
 
-class TestSegredosNuncaVaoParaODisco(ComPastaTemporaria):
-    """O teste mais importante: nenhum segredo pode ser gravado."""
+class TestSecretsNeverReachTheDisk(WithTempProject):
+    """The most important test: no secret may be stored."""
 
-    def test_token_falso_em_todos_os_campos_nao_chega_ao_disco(self):
-        url = "https://" + "admin:" + FAKE_URL_PASS + "@db.exemplo.com/app"
-        _, rule_id, _ = self.rodar(
+    def test_fake_token_in_every_field_never_reaches_the_disk(self):
+        url = "https://" + "admin:" + FAKE_URL_PASS + "@db.example.com/app"
+        _, rule_id, _ = self.run_cli(
             "add",
-            "--rule", f"Usar o token {FAKE_GITHUB} só em CI",
-            "--why", f"a chave {FAKE_ANTHROPIC} é da conta paga",
+            "--rule", f"Use the token {FAKE_GITHUB} only in CI",
+            "--why", f"the key {FAKE_ANTHROPIC} belongs to the paid account",
             "--who", f"Ana {FAKE_AWS}",
-            "--source", f"API_KEY={FAKE_PASSWORD} e o banco em {url}",
+            "--source", f"API_KEY={FAKE_PASSWORD} and the database at {url}",
             "--paths", f"src/{FAKE_GITHUB}/**",
             "--expires", f"file_missing:{FAKE_GITHUB}.txt",
             "--enforce", f"curl .*{FAKE_ANTHROPIC}",
         )
-        self.rodar("retire", rule_id, "--reason", f"SENHA={FAKE_PASSWORD}")
+        self.run_cli("retire", rule_id, "--reason", f"SENHA={FAKE_PASSWORD}")
 
-        bruto = self.ler_bruto()
-        for segredo in (FAKE_GITHUB, FAKE_ANTHROPIC, FAKE_AWS, FAKE_PASSWORD, FAKE_URL_PASS):
-            self.assertNotIn(segredo, bruto)
-        self.assertIn("[REDACTED]", bruto)
-        # O resto do texto continua útil.
-        self.assertIn("só em CI", bruto)
-        self.assertIn("db.exemplo.com", bruto)
+        raw = self.read_raw()
+        for secret in (FAKE_GITHUB, FAKE_ANTHROPIC, FAKE_AWS, FAKE_PASSWORD, FAKE_URL_PASS):
+            self.assertNotIn(secret, raw)
+        self.assertIn("[REDACTED]", raw)
+        # The rest of the text stays useful.
+        self.assertIn("only in CI", raw)
+        self.assertIn("db.example.com", raw)
 
-    def test_supersede_tambem_redige(self):
-        _, antiga, _ = self.rodar("add", "--rule", "r", "--why", "w")
-        self.rodar("supersede", antiga, "--rule", "r2", "--why", f"TOKEN={FAKE_PASSWORD}")
-        self.assertNotIn(FAKE_PASSWORD, self.ler_bruto())
+    def test_supersede_also_redacts(self):
+        _, old, _ = self.run_cli("add", "--rule", "r", "--why", "w")
+        self.run_cli("supersede", old, "--rule", "r2", "--why", f"TOKEN={FAKE_PASSWORD}")
+        self.assertNotIn(FAKE_PASSWORD, self.read_raw())
 
-    def test_cli_de_verdade_nao_grava_segredo(self):
-        """Roda o script como a pessoa rodaria, em outro processo."""
-        env = dict(os.environ, CLAUDE_PROJECT_DIR=self.pasta.name)
+    def test_real_cli_does_not_store_secret(self):
+        """Runs the script the way a person would, in another process."""
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=self.folder.name)
         script = os.path.join(SCRIPTS, "memory.py")
-        resultado = subprocess.run(
+        result = subprocess.run(
             [sys.executable, script, "add", "--rule", f"token {FAKE_GITHUB}", "--why", "w"],
             capture_output=True, text=True, env=env,
         )
-        self.assertEqual(resultado.returncode, 0, resultado.stderr)
-        self.assertNotIn(FAKE_GITHUB, self.ler_bruto())
-        lista = subprocess.run(
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(FAKE_GITHUB, self.read_raw())
+        listing = subprocess.run(
             [sys.executable, script, "list"], capture_output=True, text=True, env=env
         )
-        self.assertIn("[REDACTED]", lista.stdout)
+        self.assertIn("[REDACTED]", listing.stdout)
 
 
 class TestRedact(unittest.TestCase):
-    """redact() sozinha, padrão por padrão."""
+    """redact() on its own, pattern by pattern."""
 
-    def assertSome(self, texto, segredo):
-        limpo = redact(texto)
-        self.assertNotIn(segredo, limpo)
-        self.assertIn("[REDACTED]", limpo)
-        return limpo
+    def assertRedacted(self, text, secret):
+        clean = redact(text)
+        self.assertNotIn(secret, clean)
+        self.assertIn("[REDACTED]", clean)
+        return clean
 
-    def test_tokens_conhecidos(self):
-        for segredo in (
+    def test_known_tokens(self):
+        for secret in (
             FAKE_GITHUB,
             FAKE_ANTHROPIC,
             FAKE_AWS,
@@ -232,42 +232,42 @@ class TestRedact(unittest.TestCase):
             "npm_" + "c" * 36,
             "xoxb-" + "1234567890-abc",
         ):
-            self.assertSome(f"usar {segredo} aqui", segredo)
+            self.assertRedacted(f"use {secret} here", secret)
 
-    def test_bearer_mantem_a_palavra(self):
-        limpo = self.assertSome(f"Authorization: Bearer {FAKE_BEARER}", FAKE_BEARER)
-        self.assertIn("Bearer [REDACTED]", limpo)
+    def test_bearer_keeps_the_word(self):
+        clean = self.assertRedacted(f"Authorization: Bearer {FAKE_BEARER}", FAKE_BEARER)
+        self.assertIn("Bearer [REDACTED]", clean)
 
-    def test_chave_privada_inteira(self):
-        bloco = (
+    def test_whole_private_key(self):
+        block = (
             "-----BEGIN RSA " + "PRIVATE KEY-----\n" + FAKE_KEY_BODY
             + "\n-----END RSA " + "PRIVATE KEY-----"
         )
-        limpo = self.assertSome(f"antes\n{bloco}\ndepois", FAKE_KEY_BODY)
-        self.assertEqual(limpo, "antes\n[REDACTED]\ndepois")
+        clean = self.assertRedacted(f"before\n{block}\nafter", FAKE_KEY_BODY)
+        self.assertEqual(clean, "before\n[REDACTED]\nafter")
 
-    def test_chave_privada_cortada(self):
-        self.assertSome("-----BEGIN " + "PRIVATE KEY-----\n" + FAKE_KEY_BODY, FAKE_KEY_BODY)
+    def test_truncated_private_key(self):
+        self.assertRedacted("-----BEGIN " + "PRIVATE KEY-----\n" + FAKE_KEY_BODY, FAKE_KEY_BODY)
 
-    def test_url_com_usuario_e_senha(self):
+    def test_url_with_user_and_password(self):
         url = "postgres://" + "app:" + FAKE_URL_PASS + "@localhost:5432/db"
-        limpo = self.assertSome(url, FAKE_URL_PASS)
-        self.assertEqual(limpo, "postgres://[REDACTED]@localhost:5432/db")
+        clean = self.assertRedacted(url, FAKE_URL_PASS)
+        self.assertEqual(clean, "postgres://[REDACTED]@localhost:5432/db")
 
-    def test_atribuicoes(self):
-        for texto in (
-            f"SENHA={FAKE_PASSWORD}",
+    def test_assignments(self):
+        for text in (
+            f"SENHA={FAKE_PASSWORD}",  # Portuguese for "password": still caught
             f"DB_PASSWORD = {FAKE_PASSWORD}",
             f"export GITHUB_TOKEN='{FAKE_PASSWORD}'",
             f'"api_key": "{FAKE_PASSWORD}"',
             f"client_secret: {FAKE_PASSWORD}",
         ):
-            limpo = self.assertSome(texto, FAKE_PASSWORD)
-            self.assertNotIn("naoconte", limpo, texto)
+            clean = self.assertRedacted(text, FAKE_PASSWORD)
+            self.assertNotIn("donottell", clean, text)
 
-    def test_texto_normal_nao_muda(self):
-        texto = "Não mexer em src/legacy até o redesign; ver https://exemplo.com/docs"
-        self.assertEqual(redact(texto), texto)
+    def test_plain_text_is_unchanged(self):
+        text = "Do not touch src/legacy until the redesign; see https://example.com/docs"
+        self.assertEqual(redact(text), text)
 
     def test_none(self):
         self.assertIsNone(redact(None))

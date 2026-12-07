@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Hook PreToolUse para a ferramenta Bash: bloqueia comandos com rm -rf.
+"""PreToolUse hook for the Bash tool: blocks commands with rm -rf.
 
-O Claude Code envia, pela entrada padrão, um JSON descrevendo a chamada
-de ferramenta que está prestes a acontecer. Lemos tool_input.command e,
-se for um rm recursivo e forçado, saímos com código 2: o Claude Code
-cancela a chamada e mostra ao Claude o que escrevemos em stderr.
+Claude Code sends, on standard input, a JSON describing the tool call
+that is about to happen. We read tool_input.command and, if it is a
+recursive and forced rm, exit with code 2: Claude Code cancels the call
+and shows Claude what we wrote to stderr.
 """
 import json
 import re
 import sys
 
-# "rm" como comando (início, ou depois de ; & | ( ` ou espaço), seguido de
-# opções que juntas incluem recursivo (-r/-R/--recursive) e forçado
-# (-f/--force), em qualquer ordem: -rf, -fr, -Rf, -r -f, --recursive --force...
+# "rm" as a command (at the start, or after ; & | ( ` or whitespace), followed
+# by options that together include recursive (-r/-R/--recursive) and forced
+# (-f/--force), in any order: -rf, -fr, -Rf, -r -f, --recursive --force...
 RM = re.compile(r"(?:^|[;&|(`\s])(?:sudo\s+)?rm((?:\s+-{1,2}[A-Za-z-]+)+)")
 
 
@@ -31,19 +31,19 @@ def main() -> int:
     try:
         data = json.load(sys.stdin)
     except json.JSONDecodeError:
-        return 0  # entrada inesperada: não bloqueia (falha aberta)
+        return 0  # unexpected input: do not block (fail open)
 
     command = (data.get("tool_input") or {}).get("command", "")
     if not isinstance(command, str) or not is_rm_rf(command):
-        return 0  # libera o comando
+        return 0  # allow the command
 
     print(
-        "Bloqueado pelo plugin never-say-it-twice: o comando usa 'rm -rf', "
-        "que apaga arquivos de forma recursiva e sem confirmação, sem como desfazer. "
-        "Apague arquivos específicos sem -rf, ou peça à pessoa que rode o comando ela mesma.",
+        "Blocked by the never-say-it-twice plugin: the command uses 'rm -rf', "
+        "which deletes files recursively and without confirmation, with no way to undo it. "
+        "Delete specific files without -rf, or ask the person to run the command themselves.",
         file=sys.stderr,
     )
-    return 2  # exit code 2 = bloquear a chamada da ferramenta
+    return 2  # exit code 2 = block the tool call
 
 
 if __name__ == "__main__":

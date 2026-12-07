@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Guarda as regras do projeto: o que foi combinado, por quem, quando e por quê.
+"""Stores the project's rules: what was agreed, by whom, when and why.
 
-As regras ficam em <projeto>/.claude/never-say-it-twice/rules.jsonl,
-uma regra por linha, em JSON. Subcomandos:
+Rules live in <project>/.claude/never-say-it-twice/rules.jsonl,
+one rule per line, as JSON. Subcommands:
 
-    add        cria uma regra nova
-    list       mostra as regras ativas (--all mostra todas)
-    supersede  troca uma regra por outra nova, sem apagar a antiga
-    retire     aposenta uma regra e guarda o motivo
+    add        create a new rule
+    list       show active rules (--all shows every rule)
+    supersede  replace a rule with a new one, without deleting the old one
+    retire     retire a rule and record the reason
 
-Exemplo:
-    python3 memory.py add --rule "Não mexer em src/legacy" \\
-        --why "vai ser reescrito no redesign" --paths "src/legacy/**" \\
+Example:
+    python3 memory.py add --rule "Do not touch src/legacy" \\
+        --why "it will be rewritten in the redesign" --paths "src/legacy/**" \\
         --expires branch_merged:redesign
 
-Todo texto passa por redact() antes de ir para o disco, para nunca
-guardar um segredo.
+All text goes through redact() before it reaches the disk, so a secret
+is never stored.
 """
 import argparse
 import datetime
@@ -28,147 +28,147 @@ import sys
 
 from redact import redact
 
-# Tipos aceitos em --expires (tipo:valor). Aqui só guardamos; quem decide
-# se a regra expirou é outro script do plugin.
-TIPOS_DE_EXPIRACAO = ("branch_merged", "date", "file_missing")
+# Types accepted by --expires (type:value). We only store them here; another
+# script in the plugin decides whether the rule has expired.
+EXPIRY_TYPES = ("branch_merged", "date", "file_missing")
 
 
-class ErroDeUso(Exception):
-    """Erro causado pelo que a pessoa digitou: vira mensagem, não traceback."""
+class UsageError(Exception):
+    """Error caused by what the person typed: shown as a message, not a traceback."""
 
 
 # ---------------------------------------------------------------------------
-# Onde fica o arquivo
+# Where the file lives
 # ---------------------------------------------------------------------------
 
 def project_dir():
-    """Pasta do projeto: $CLAUDE_PROJECT_DIR, senão a raiz do git, senão a pasta atual."""
-    pasta = os.environ.get("CLAUDE_PROJECT_DIR")
-    if pasta:
-        return pasta
+    """Project folder: $CLAUDE_PROJECT_DIR, else the git root, else the current folder."""
+    folder = os.environ.get("CLAUDE_PROJECT_DIR")
+    if folder:
+        return folder
     try:
-        resultado = subprocess.run(
+        result = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             capture_output=True, text=True, check=True,
         )
-        return resultado.stdout.strip()
+        return result.stdout.strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
-        # Não é um repositório git (ou o git nem está instalado).
+        # Not a git repository (or git is not even installed).
         return os.getcwd()
 
 
 def rules_file():
-    """Caminho completo do rules.jsonl."""
+    """Full path of rules.jsonl."""
     return os.path.join(project_dir(), ".claude", "never-say-it-twice", "rules.jsonl")
 
 
 # ---------------------------------------------------------------------------
-# Ler e gravar
+# Reading and writing
 # ---------------------------------------------------------------------------
 
 def load_rules():
-    """Lê todas as regras do arquivo. Arquivo inexistente = lista vazia."""
-    caminho = rules_file()
-    if not os.path.exists(caminho):
+    """Read every rule from the file. Missing file = empty list."""
+    path = rules_file()
+    if not os.path.exists(path):
         return []
-    regras = []
-    with open(caminho, encoding="utf-8") as arquivo:
-        for linha in arquivo:
-            linha = linha.strip()
-            if linha:  # pula linhas em branco
-                regras.append(json.loads(linha))
-    return regras
+    rules = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:  # skip blank lines
+                rules.append(json.loads(line))
+    return rules
 
 
-def append_rule(regra):
-    """Acrescenta uma regra no fim do arquivo (usado pelo add)."""
-    caminho = rules_file()
-    os.makedirs(os.path.dirname(caminho), exist_ok=True)
-    with open(caminho, "a", encoding="utf-8") as arquivo:
-        # ensure_ascii=False mantém acentos legíveis no arquivo.
-        arquivo.write(json.dumps(regra, ensure_ascii=False) + "\n")
+def append_rule(rule):
+    """Append a rule to the end of the file (used by add)."""
+    path = rules_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        # ensure_ascii=False keeps accented characters readable in the file.
+        f.write(json.dumps(rule, ensure_ascii=False) + "\n")
 
 
-def save_rules(regras):
-    """Reescreve o arquivo inteiro (usado por supersede e retire).
+def save_rules(rules):
+    """Rewrite the whole file (used by supersede and retire).
 
-    Grava primeiro num arquivo temporário e depois troca de nome com
-    os.replace, que é atômico: se o programa cair no meio, o arquivo
-    antigo continua inteiro.
+    Writes to a temporary file first and then renames it with
+    os.replace, which is atomic: if the program dies halfway, the old
+    file stays intact.
     """
-    caminho = rules_file()
-    os.makedirs(os.path.dirname(caminho), exist_ok=True)
-    temporario = caminho + ".tmp"
-    with open(temporario, "w", encoding="utf-8") as arquivo:
-        for regra in regras:
-            arquivo.write(json.dumps(regra, ensure_ascii=False) + "\n")
-    os.replace(temporario, caminho)
+    path = rules_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        for rule in rules:
+            f.write(json.dumps(rule, ensure_ascii=False) + "\n")
+    os.replace(tmp_path, path)
 
 
 # ---------------------------------------------------------------------------
-# Montar uma regra a partir dos argumentos
+# Building a rule from the arguments
 # ---------------------------------------------------------------------------
 
-def agora_utc():
-    """Data e hora atual em UTC, formato ISO (ex.: 2026-12-05T14:00:00+00:00)."""
+def utc_now():
+    """Current date and time in UTC, ISO format (e.g. 2026-12-05T14:00:00+00:00)."""
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
 def git_user_name():
-    """O git config user.name do projeto, ou "unknown" se não houver."""
+    """The project's git config user.name, or "unknown" if there is none."""
     try:
-        resultado = subprocess.run(
+        result = subprocess.run(
             ["git", "-C", project_dir(), "config", "user.name"],
             capture_output=True, text=True, check=True,
         )
-        return resultado.stdout.strip() or "unknown"
+        return result.stdout.strip() or "unknown"
     except (subprocess.CalledProcessError, FileNotFoundError):
         return "unknown"
 
 
-def parse_paths(texto):
-    """'src/**, docs/*.md' -> ['src/**', 'docs/*.md']. Vazio -> [] (regra global)."""
-    if not texto:
+def parse_paths(text):
+    """'src/**, docs/*.md' -> ['src/**', 'docs/*.md']. Empty -> [] (global rule)."""
+    if not text:
         return []
-    return [redact(p.strip()) for p in texto.split(",") if p.strip()]
+    return [redact(p.strip()) for p in text.split(",") if p.strip()]
 
 
-def parse_expires(texto):
-    """'date:2026-12-20' -> {'type': 'date', 'value': '2026-12-20'}. Vazio -> None."""
-    if not texto:
+def parse_expires(text):
+    """'date:2026-12-20' -> {'type': 'date', 'value': '2026-12-20'}. Empty -> None."""
+    if not text:
         return None
-    tipo, separador, valor = texto.partition(":")
-    tipo, valor = tipo.strip(), valor.strip()
-    if not separador or not valor:
-        raise ErroDeUso(f"--expires precisa ser tipo:valor, recebi {texto!r}")
-    if tipo not in TIPOS_DE_EXPIRACAO:
-        raise ErroDeUso(
-            f"--expires: tipo {tipo!r} desconhecido; use um destes: "
-            + ", ".join(TIPOS_DE_EXPIRACAO)
+    kind, separator, value = text.partition(":")
+    kind, value = kind.strip(), value.strip()
+    if not separator or not value:
+        raise UsageError(f"--expires must be type:value, got {text!r}")
+    if kind not in EXPIRY_TYPES:
+        raise UsageError(
+            f"--expires: unknown type {kind!r}; use one of: "
+            + ", ".join(EXPIRY_TYPES)
         )
-    if tipo == "date":
+    if kind == "date":
         try:
-            datetime.date.fromisoformat(valor)
+            datetime.date.fromisoformat(value)
         except ValueError:
-            raise ErroDeUso(f"--expires date: {valor!r} não é uma data AAAA-MM-DD")
-    return {"type": tipo, "value": redact(valor)}
+            raise UsageError(f"--expires date: {value!r} is not a YYYY-MM-DD date")
+    return {"type": kind, "value": redact(value)}
 
 
-def parse_enforce(texto):
-    """Confere que --enforce é uma regex válida. Vazio -> None."""
-    if not texto:
+def parse_enforce(text):
+    """Check that --enforce is a valid regex. Empty -> None."""
+    if not text:
         return None
     try:
-        re.compile(texto)
-    except re.error as erro:
-        raise ErroDeUso(f"--enforce não é uma regex válida: {erro}")
-    return redact(texto)
+        re.compile(text)
+    except re.error as err:
+        raise UsageError(f"--enforce is not a valid regex: {err}")
+    return redact(text)
 
 
 def make_rule(args):
-    """Monta o dicionário da regra. Todo texto passa por redact()."""
+    """Build the rule dictionary. All text goes through redact()."""
     return {
-        "id": "r-" + secrets.token_hex(4),  # ex.: r-1a2b3c4d
+        "id": "r-" + secrets.token_hex(4),  # e.g. r-1a2b3c4d
         "rule": redact(args.rule),
         "why": redact(args.why),
         "who": redact(args.who or git_user_name()),
@@ -176,127 +176,127 @@ def make_rule(args):
         "paths": parse_paths(args.paths),
         "expires": parse_expires(args.expires),
         "enforce": parse_enforce(args.enforce),
-        "when": agora_utc(),
+        "when": utc_now(),
         "status": "active",
         "violations": 0,
     }
 
 
-def find_rule(regras, rule_id):
-    """Acha a regra pelo id, ou dá erro."""
-    for regra in regras:
-        if regra["id"] == rule_id:
-            return regra
-    raise ErroDeUso(f"não achei a regra {rule_id}")
+def find_rule(rules, rule_id):
+    """Find the rule by id, or raise an error."""
+    for rule in rules:
+        if rule["id"] == rule_id:
+            return rule
+    raise UsageError(f"rule {rule_id} not found")
 
 
 # ---------------------------------------------------------------------------
-# Subcomandos
+# Subcommands
 # ---------------------------------------------------------------------------
 
 def cmd_add(args):
-    regra = make_rule(args)
-    append_rule(regra)
-    print(regra["id"])
+    rule = make_rule(args)
+    append_rule(rule)
+    print(rule["id"])
 
 
 def cmd_list(args):
-    regras = load_rules()
+    rules = load_rules()
     if not args.all:
-        regras = [r for r in regras if r["status"] == "active"]
-    if not regras:
-        print("Nenhuma regra." if args.all else "Nenhuma regra ativa.")
+        rules = [r for r in rules if r["status"] == "active"]
+    if not rules:
+        print("No rules." if args.all else "No active rules.")
         return
-    for regra in regras:
-        print(format_rule(regra))
+    for rule in rules:
+        print(format_rule(rule))
         print()
 
 
-def format_rule(regra):
-    """Texto legível de uma regra, várias linhas."""
-    linhas = [f"[{regra['id']}] {regra['rule']}"]
-    if regra.get("status") != "active":
-        linhas[0] += f"  ({regra['status']})"
-    linhas.append(f"    por quê: {regra['why']}")
-    linhas.append(f"    quem:    {regra['who']}, em {regra['when']}")
-    onde = ", ".join(regra["paths"]) if regra.get("paths") else "global"
-    linhas.append(f"    onde:    {onde}")
-    if regra.get("expires"):
-        linhas.append(f"    expira:  {regra['expires']['type']}:{regra['expires']['value']}")
-    if regra.get("enforce"):
-        linhas.append(f"    bloqueia comandos que casam com: {regra['enforce']}")
-    if regra.get("source"):
-        linhas.append(f"    origem:  {regra['source']}")
-    if regra.get("superseded_by"):
-        linhas.append(f"    trocada por: {regra['superseded_by']}")
-    if regra.get("retired_reason"):
-        linhas.append(f"    aposentada: {regra['retired_reason']}")
-    return "\n".join(linhas)
+def format_rule(rule):
+    """Readable text for one rule, several lines."""
+    lines = [f"[{rule['id']}] {rule['rule']}"]
+    if rule.get("status") != "active":
+        lines[0] += f"  ({rule['status']})"
+    lines.append(f"    why:     {rule['why']}")
+    lines.append(f"    who:     {rule['who']}, at {rule['when']}")
+    where = ", ".join(rule["paths"]) if rule.get("paths") else "global"
+    lines.append(f"    where:   {where}")
+    if rule.get("expires"):
+        lines.append(f"    expires: {rule['expires']['type']}:{rule['expires']['value']}")
+    if rule.get("enforce"):
+        lines.append(f"    blocks commands matching: {rule['enforce']}")
+    if rule.get("source"):
+        lines.append(f"    source:  {rule['source']}")
+    if rule.get("superseded_by"):
+        lines.append(f"    superseded by: {rule['superseded_by']}")
+    if rule.get("retired_reason"):
+        lines.append(f"    retired: {rule['retired_reason']}")
+    return "\n".join(lines)
 
 
 def cmd_supersede(args):
-    regras = load_rules()
-    antiga = find_rule(regras, args.id)
-    if antiga["status"] != "active":
-        raise ErroDeUso(f"a regra {args.id} não está ativa (status: {antiga['status']})")
-    nova = make_rule(args)
-    nova["supersedes"] = antiga["id"]
-    # A antiga não é apagada: só muda de status e aponta para a nova.
-    antiga["status"] = "superseded"
-    antiga["superseded_by"] = nova["id"]
-    antiga["superseded_at"] = nova["when"]
-    regras.append(nova)
-    save_rules(regras)
-    print(nova["id"])
+    rules = load_rules()
+    old = find_rule(rules, args.id)
+    if old["status"] != "active":
+        raise UsageError(f"rule {args.id} is not active (status: {old['status']})")
+    new = make_rule(args)
+    new["supersedes"] = old["id"]
+    # The old rule is not deleted: only its status changes and it points to the new one.
+    old["status"] = "superseded"
+    old["superseded_by"] = new["id"]
+    old["superseded_at"] = new["when"]
+    rules.append(new)
+    save_rules(rules)
+    print(new["id"])
 
 
 def cmd_retire(args):
-    regras = load_rules()
-    regra = find_rule(regras, args.id)
-    if regra["status"] != "active":
-        raise ErroDeUso(f"a regra {args.id} não está ativa (status: {regra['status']})")
-    regra["status"] = "retired"
-    regra["retired_reason"] = redact(args.reason)
-    regra["retired_at"] = agora_utc()
-    save_rules(regras)
-    print(f"{regra['id']} aposentada")
+    rules = load_rules()
+    rule = find_rule(rules, args.id)
+    if rule["status"] != "active":
+        raise UsageError(f"rule {args.id} is not active (status: {rule['status']})")
+    rule["status"] = "retired"
+    rule["retired_reason"] = redact(args.reason)
+    rule["retired_at"] = utc_now()
+    save_rules(rules)
+    print(f"{rule['id']} retired")
 
 
 # ---------------------------------------------------------------------------
-# Linha de comando
+# Command line
 # ---------------------------------------------------------------------------
 
 def add_rule_arguments(parser):
-    """Os campos de uma regra, comuns ao add e ao supersede."""
-    parser.add_argument("--rule", required=True, help="a regra, numa frase")
-    parser.add_argument("--why", required=True, help="o motivo")
-    parser.add_argument("--who", default="", help="quem pediu (padrão: git user.name)")
-    parser.add_argument("--source", default="", help="a frase original ou o contexto")
-    parser.add_argument("--paths", default="", help="globs separados por vírgula; vazio = global")
-    parser.add_argument("--expires", default="", help="tipo:valor, ex. date:2026-12-20")
-    parser.add_argument("--enforce", default="", help="regex de comando a bloquear")
+    """The fields of a rule, shared by add and supersede."""
+    parser.add_argument("--rule", required=True, help="the rule, in one sentence")
+    parser.add_argument("--why", required=True, help="the reason")
+    parser.add_argument("--who", default="", help="who asked for it (default: git user.name)")
+    parser.add_argument("--source", default="", help="the original sentence or context")
+    parser.add_argument("--paths", default="", help="comma-separated globs; empty = global")
+    parser.add_argument("--expires", default="", help="type:value, e.g. date:2026-12-20")
+    parser.add_argument("--enforce", default="", help="regex of commands to block")
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="Regras do projeto (never-say-it-twice).")
-    sub = parser.add_subparsers(dest="comando", required=True)
+    parser = argparse.ArgumentParser(description="Project rules (never-say-it-twice).")
+    sub = parser.add_subparsers(dest="command", required=True)
 
-    p_add = sub.add_parser("add", help="cria uma regra")
+    p_add = sub.add_parser("add", help="create a rule")
     add_rule_arguments(p_add)
     p_add.set_defaults(func=cmd_add)
 
-    p_list = sub.add_parser("list", help="mostra as regras ativas")
-    p_list.add_argument("--all", action="store_true", help="inclui as inativas")
+    p_list = sub.add_parser("list", help="show active rules")
+    p_list.add_argument("--all", action="store_true", help="include inactive rules")
     p_list.set_defaults(func=cmd_list)
 
-    p_sup = sub.add_parser("supersede", help="troca uma regra por uma nova")
+    p_sup = sub.add_parser("supersede", help="replace a rule with a new one")
     p_sup.add_argument("id")
     add_rule_arguments(p_sup)
     p_sup.set_defaults(func=cmd_supersede)
 
-    p_ret = sub.add_parser("retire", help="aposenta uma regra")
+    p_ret = sub.add_parser("retire", help="retire a rule")
     p_ret.add_argument("id")
-    p_ret.add_argument("--reason", required=True, help="por que deixou de valer")
+    p_ret.add_argument("--reason", required=True, help="why it no longer applies")
     p_ret.set_defaults(func=cmd_retire)
     return parser
 
@@ -305,8 +305,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         args.func(args)
-    except ErroDeUso as erro:
-        print(f"erro: {erro}", file=sys.stderr)
+    except UsageError as err:
+        print(f"error: {err}", file=sys.stderr)
         return 1
     return 0
 

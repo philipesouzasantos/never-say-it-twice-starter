@@ -1,5 +1,5 @@
 {
-  "description": "Bloqueia comandos Bash destrutivos (rm -rf).",
+  "description": "Blocks destructive Bash commands (rm -rf).",
   "hooks": {
     "PreToolUse": [
       {
