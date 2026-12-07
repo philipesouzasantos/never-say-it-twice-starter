@@ -1,5 +1,5 @@
 {
-  "description": "Shows the project's agreed rules at session start, nudges Claude to record decisions the user states, and blocks destructive Bash commands (rm -rf).",
+  "description": "Shows the project's agreed rules at session start, nudges Claude to record decisions the user states, and blocks commands and edits that break a rule marked for enforcement (--enforce / --block-edits).",
   "hooks": {
     "SessionStart": [
       {
@@ -25,11 +25,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/block_rm_rf.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"",
             "timeout": 10
           }
         ]

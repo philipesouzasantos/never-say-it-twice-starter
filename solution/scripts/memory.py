@@ -12,7 +12,11 @@ one rule per line, as JSON. Subcommands:
 Example:
     python3 memory.py add --rule "Do not touch src/legacy" \\
         --why "it will be rewritten in the redesign" --paths "src/legacy/**" \\
-        --expires branch_merged:redesign
+        --expires branch_merged:redesign --block-edits
+
+--enforce "<regex>" blocks Bash commands that match the regex, and
+--block-edits (which needs --paths) blocks edits to files under the rule's
+paths; hooks/guard.py does the blocking and counts each one in "violations".
 
 All text goes through redact() before it reaches the disk, so a secret
 is never stored.
@@ -154,6 +158,51 @@ def parse_expires(text):
     return {"type": kind, "value": redact(value)}
 
 
+def glob_to_regex(glob):
+    """Compile a path glob: ** crosses folders, * and ? do not.
+
+    A glob without wildcards also covers everything under it, as a folder
+    ("src/legacy" matches "src/legacy/old.py"), and "src/legacy/**" also
+    matches the folder "src/legacy" itself.
+    """
+    glob = glob.strip().replace("\\", "/").rstrip("/")
+    while glob.startswith("./"):
+        glob = glob[2:]
+    has_wildcard = any(c in glob for c in "*?")  # "[" is matched literally below
+    out, i = [], 0
+    while i < len(glob):
+        if glob.startswith("/**", i) and i + 3 == len(glob):
+            out.append("(?:/.*)?")  # "dir/**": the folder and everything under it
+            i += 3
+        elif glob.startswith("**/", i):
+            out.append("(?:.*/)?")  # "**/x": x at any depth, including the top
+            i += 3
+        elif glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif glob[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    if not has_wildcard:
+        out.append("(?:/.*)?")
+    return re.compile("".join(out) + r"\Z", re.DOTALL)
+
+
+def path_matches(rel_path, globs):
+    """True if a project-relative path (with / separators) matches any glob."""
+    rel_path = rel_path.replace("\\", "/")
+    for glob in globs or []:
+        if glob and glob.strip() and glob_to_regex(glob).match(rel_path):
+            return True
+    return False
+
+
 def parse_enforce(text):
     """Check that --enforce is a valid regex. Empty -> None."""
     if not text:
@@ -167,15 +216,19 @@ def parse_enforce(text):
 
 def make_rule(args):
     """Build the rule dictionary. All text goes through redact()."""
+    paths = parse_paths(args.paths)
+    if args.block_edits and not paths:
+        raise UsageError("--block-edits needs --paths: it blocks edits to those paths")
     return {
         "id": "r-" + secrets.token_hex(4),  # e.g. r-1a2b3c4d
         "rule": redact(args.rule),
         "why": redact(args.why),
         "who": redact(args.who or git_user_name()),
         "source": redact(args.source or ""),
-        "paths": parse_paths(args.paths),
+        "paths": paths,
         "expires": parse_expires(args.expires),
         "enforce": parse_enforce(args.enforce),
+        "block_edits": bool(args.block_edits),
         "when": utc_now(),
         "status": "active",
         "violations": 0,
@@ -225,6 +278,13 @@ def format_rule(rule):
         lines.append(f"    expires: {rule['expires']['type']}:{rule['expires']['value']}")
     if rule.get("enforce"):
         lines.append(f"    blocks commands matching: {rule['enforce']}")
+    if rule.get("block_edits"):
+        lines.append("    blocks edits to its paths")
+    if (rule.get("violations") or 0) > 0:
+        last = rule.get("last_violation")
+        lines.append(
+            f"    violations: {rule['violations']}" + (f" (last: {last})" if last else "")
+        )
     if rule.get("source"):
         lines.append(f"    source:  {rule['source']}")
     if rule.get("superseded_by"):
@@ -275,6 +335,10 @@ def add_rule_arguments(parser):
     parser.add_argument("--paths", default="", help="comma-separated globs; empty = global")
     parser.add_argument("--expires", default="", help="type:value, e.g. date:2026-12-20")
     parser.add_argument("--enforce", default="", help="regex of commands to block")
+    parser.add_argument(
+        "--block-edits", action="store_true",
+        help="block edits to files under --paths (needs --paths)",
+    )
 
 
 def build_parser():

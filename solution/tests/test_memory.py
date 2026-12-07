@@ -117,6 +117,62 @@ class TestAdd(WithTempProject):
         self.assertEqual(code, 1)
         self.assertFalse(os.path.exists(self.rules_path))
 
+    def test_block_edits_is_stored(self):
+        self.run_cli("add", "--rule", "r", "--why", "w")
+        self.run_cli("add", "--rule", "r", "--why", "w", "--paths", "src/legacy/**",
+                     "--block-edits")
+        first, second = self.read_rules()
+        self.assertIs(first["block_edits"], False)
+        self.assertIs(second["block_edits"], True)
+
+    def test_block_edits_without_paths_writes_nothing(self):
+        code, _, err = self.run_cli("add", "--rule", "r", "--why", "w", "--block-edits")
+        self.assertEqual(code, 1)
+        self.assertIn("--paths", err)
+        self.assertFalse(os.path.exists(self.rules_path))
+
+    def test_supersede_with_block_edits(self):
+        _, old_id, _ = self.run_cli("add", "--rule", "r", "--why", "w")
+        code, _, _ = self.run_cli("supersede", old_id, "--rule", "r2", "--why", "w",
+                                  "--block-edits")
+        self.assertEqual(code, 1)  # no --paths: usage error, old rule untouched
+        self.assertEqual(self.read_rules()[0]["status"], "active")
+        code, new_id, _ = self.run_cli("supersede", old_id, "--rule", "r2", "--why", "w",
+                                       "--paths", "src/**", "--block-edits")
+        self.assertEqual(code, 0)
+        new = {r["id"]: r for r in self.read_rules()}[new_id]
+        self.assertTrue(new["block_edits"])
+
+
+class TestPathMatches(unittest.TestCase):
+
+    def check(self, path, glob, expected):
+        self.assertEqual(memory.path_matches(path, [glob]), expected, (path, glob))
+
+    def test_double_star_crosses_folders(self):
+        self.check("src/legacy/old.py", "src/legacy/**", True)
+        self.check("src/legacy/a/b/c.py", "src/legacy/**", True)
+        self.check("src/legacy", "src/legacy/**", True)
+        self.check("src/app.py", "src/legacy/**", False)
+        self.check("docs/a/b.md", "**/*.md", True)
+        self.check("b.md", "**/*.md", True)
+
+    def test_single_star_stays_in_one_folder(self):
+        self.check("src/app.py", "src/*.py", True)
+        self.check("src/legacy/old.py", "src/*.py", False)
+        self.check("src/a.py", "src/?.py", True)
+
+    def test_plain_folder_covers_its_contents(self):
+        self.check("src/legacy/old.py", "src/legacy", True)
+        self.check("src/legacy/old.py", "./src/legacy/", True)
+        self.check("src/legacyx/old.py", "src/legacy", False)
+        # "[" has no special meaning: a plain folder name that contains it.
+        self.check("src/[old]/a.py", "src/[old]", True)
+        self.check("src/o/a.py", "src/[old]", False)
+
+    def test_no_globs_matches_nothing(self):
+        self.assertFalse(memory.path_matches("src/app.py", []))
+
 
 class TestSupersedeAndRetire(WithTempProject):
 
