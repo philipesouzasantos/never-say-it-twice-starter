@@ -1,6 +1,17 @@
 {
-  "description": "Blocks destructive Bash commands (rm -rf).",
+  "description": "Shows the project's agreed rules at session start and blocks destructive Bash commands (rm -rf).",
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session_start.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
