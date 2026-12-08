@@ -11,6 +11,10 @@ one rule per line, as JSON. Subcommands:
     allow-once let one blocked action through, approved by the person:
                the exception is valid for 30 minutes and for one tool call
 
+add and supersede take --kind decision (the default) or --kind lesson, for
+the right way to do something learned from a failed command; list and the
+SessionStart hook mark lessons with "(lesson)".
+
 A rule with --expires ends by itself when its condition happens: the hooks
 call expire_rules(), which marks it "expired" with a concrete reason.
 
@@ -47,6 +51,10 @@ except ImportError:  # Windows: no file locks, writes are not serialised
 
 # Types accepted by --expires (type:value). expire_rules() checks them.
 EXPIRY_TYPES = ("branch_merged", "date", "file_missing", "file_exists", "tag_exists")
+
+# Kinds of rule (--kind): a decision people made, or a lesson learned from a
+# failed command (hooks/learn.py suggests recording those).
+RULE_KINDS = ("decision", "lesson")
 
 # How long an allow-once exception can be used after it was given.
 EXCEPTION_MINUTES = 30
@@ -323,6 +331,7 @@ def make_rule(args):
         "when": utc_now(),
         "status": "active",
         "violations": 0,
+        "kind": getattr(args, "kind", None) or "decision",
     }
 
 
@@ -569,9 +578,16 @@ def cmd_list(args):
         print()
 
 
+def is_lesson(rule):
+    """True for a rule recorded with --kind lesson."""
+    return rule.get("kind") == "lesson"
+
+
 def format_rule(rule):
     """Readable text for one rule, several lines."""
     lines = [f"[{rule['id']}] {rule['rule']}"]
+    if is_lesson(rule):
+        lines[0] += "  (lesson)"
     if rule.get("status") != "active":
         lines[0] += f"  ({rule['status']})"
     lines.append(f"    why:     {rule['why']}")
@@ -670,6 +686,10 @@ def add_rule_arguments(parser):
     parser.add_argument(
         "--block-edits", action="store_true",
         help="block edits to files under --paths (needs --paths)",
+    )
+    parser.add_argument(
+        "--kind", choices=RULE_KINDS, default="decision",
+        help="decision (default) or lesson: learned from a failed command",
     )
 
 

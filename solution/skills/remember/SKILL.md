@@ -37,6 +37,7 @@ If you are unsure whether something is durable, ask in one short question.
 | `--expires` | Only when there is an end condition. "until the redesign merges" → `branch_merged:<branch>`; "until Friday" → `date:YYYY-MM-DD` (work out the real date from today's date); "until we delete old_api.py" → `file_missing:old_api.py`; "until the new API exists" → `file_exists:src/new_api.py`; "until we tag v2.0" → `tag_exists:v2.0`. The rule then ends by itself: the hooks mark it expired and tell you when. |
 | `--enforce` | Only when the rule must be blocked (see "When to block"): a regex of Bash commands to block, e.g. `'\bnpm\b'`. |
 | `--block-edits` | Only when the rule must be blocked and is about files: blocks edits to the rule's `--paths` (it needs `--paths`). |
+| `--kind` | `decision` (the default) for what people agreed; `lesson` for the right way to do something, learned from a failed command (see "Lessons from failures"). |
 
 ## 3. Before adding: check for an existing rule
 
@@ -113,6 +114,36 @@ way is never their approval.
 
 `list` shows each exception under its rule: pending until HH:MM UTC, used
 (when and on what), or expired, not used.
+
+## Lessons from failures
+
+The plugin watches Bash commands. When one fails and a later one works, it
+adds a short note to your context with the failed command, its error and
+the command that worked. Record a lesson only if the pair shows how the
+project really works: the right command, a needed setup step, the right
+folder. Add `--kind lesson`:
+
+- `--rule`: the right way, as an imperative sentence:
+  "Run tests with ./run-tests.sh, not python3 -m unittest."
+- `--why`: the real error, summarised:
+  "plain unittest fails with ImportError because modules live in src/".
+- `--source`: where it came from:
+  "learned from a failed command on <date>: <the failed command>".
+- Check `list` first: if a lesson about the same subject exists, use
+  `supersede` (with `--kind lesson`), not `add`.
+- Do not record one-off failures: a typo, the network down, a service that
+  was not started yet, a flaky test. If the two commands are unrelated,
+  ignore the note.
+
+When a command fails again and a lesson mentions it (or the same program
+with the same main arguments), the plugin shows you that lesson: follow it.
+
+```bash
+python3 "<memory.py>" add --kind lesson \
+  --rule "Run tests with ./run-tests.sh, not python3 -m unittest." \
+  --why "plain unittest fails with ImportError because modules live in src/" \
+  --source "learned from a failed command on 2026-12-08: python3 -m unittest"
+```
 
 ## 4. Never store secrets
 

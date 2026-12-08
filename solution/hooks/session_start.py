@@ -51,8 +51,9 @@ def format_line(rule):
     """'- Use pnpm, not npm. Why: the lockfile is pnpm's. (Philipe, 2026-12-07) [r-1a2b3c4d]'"""
     date = (rule.get("when") or "")[:10]  # ISO timestamp -> YYYY-MM-DD
     who = rule.get("who") or "unknown"
+    lesson = " (lesson)" if rule.get("kind") == "lesson" else ""
     return (
-        f"- {sentence(rule.get('rule'))} Why: {sentence(rule.get('why'))} "
+        f"- {sentence(rule.get('rule'))}{lesson} Why: {sentence(rule.get('why'))} "
         f"({who}, {date}) [{rule.get('id')}]"
     )
 
