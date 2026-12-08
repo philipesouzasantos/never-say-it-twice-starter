@@ -16,6 +16,10 @@ is about to happen. Two kinds of rule can block it:
     "block_edits": true whose "paths" globs match the file being edited
     (relative to the project folder).
 
+Before a rule with --expires blocks or is shown, memory.expire_rules()
+checks whether its condition happened (a branch merged, a date passed...);
+a rule that ended neither blocks nor is shown, and Claude is told it ended.
+
 It also shows path-scoped rules, without blocking: when a tool call
 (Read, Edit, Write, MultiEdit, NotebookEdit, Glob, Grep, or a Bash command
 that names a path) reaches the paths of an active rule, the rule is added
@@ -831,6 +835,19 @@ def format_message(hits, tool, target, kind="file"):
 # Entry point
 # ---------------------------------------------------------------------------
 
+def evaluate(data, rules, project, shown):
+    """(hits, target, kind, new, path): the rules that block the call, and
+    the path-scoped rules it reaches that this session has not seen yet.
+    Errors in the scoped part only mean nothing extra is shown."""
+    hits, target, kind = find_violations(data, rules, project)
+    try:
+        scoped, path = scoped_rules(data, rules, project)
+        new = [r for r in scoped if r.get("id") not in shown]
+    except Exception:
+        new, path = [], None
+    return hits, target, kind, new, path
+
+
 def main():
     try:
         from memory import load_rules, project_dir
@@ -839,21 +856,34 @@ def main():
         if not isinstance(data, dict):
             return 0
         rules, project = load_rules(), project_dir()
-        hits, target, kind = find_violations(data, rules, project)
     except Exception:
         return 0  # fail-open: a missing/corrupt file or a bug never blocks work
 
-    # Path-scoped rules this call reaches and that this session has not
-    # seen yet. Any failure here only means nothing extra is shown.
     session = data.get("session_id")
     try:
         from memory import load_shown
 
         shown = load_shown(session)
-        scoped, path = scoped_rules(data, rules, project)
-        new = [r for r in scoped if r.get("id") not in shown]
     except Exception:
-        shown, new, path = set(), [], None
+        shown = set()
+    try:
+        hits, target, kind, new, path = evaluate(data, rules, project, shown)
+    except Exception:
+        return 0
+
+    # A rule about to block or be shown that has --expires may have ended:
+    # check first (git runs only then), and decide again without it.
+    ended = []
+    if any(r.get("expires") for r in hits + new):
+        try:
+            from memory import expire_rules
+
+            ended = expire_rules()
+            if ended:
+                rules = load_rules()
+                hits, target, kind, new, path = evaluate(data, rules, project, shown)
+        except Exception:
+            pass  # cannot check: the rules stay as they were
 
     # Rules that would block, all with a valid allow-once exception: the
     # call goes through and uses them up. If marking them used fails, the
@@ -867,6 +897,10 @@ def main():
 
     if not hits or allowed:
         context = []
+        if ended:
+            from memory import ended_line
+
+            context.append("\n".join(ended_line(r) for r in ended))
         if allowed:
             context.append(format_allowed(allowed))
         if new:
@@ -893,6 +927,10 @@ def main():
 
             message += f"\n\nOther project rules for {path}. Follow them:\n"
             message += "\n".join(format_line(r) for r in others)
+        if ended:
+            from memory import ended_line
+
+            message += "\n\n" + "\n".join(ended_line(r) for r in ended)
     except Exception:
         return 0
 

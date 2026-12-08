@@ -34,7 +34,7 @@ If you are unsure whether something is durable, ask in one short question.
 | `--who` | The name said in the conversation ("Ana"). Leave it out to use git `user.name`. If two people agreed, give both: `"Ana, Bruno"`. |
 | `--source` | The user's original sentence, word for word. |
 | `--paths` | Comma-separated globs, only when the rule is about specific folders or files: `"src/legacy/**"`. Leave it out for a project-wide rule. |
-| `--expires` | Only when there is an end condition. "until the redesign merges" → `branch_merged:<branch>`; "until Friday" → `date:YYYY-MM-DD` (work out the real date from today's date); "until we delete old_api.py" → `file_missing:old_api.py`. |
+| `--expires` | Only when there is an end condition. "until the redesign merges" → `branch_merged:<branch>`; "until Friday" → `date:YYYY-MM-DD` (work out the real date from today's date); "until we delete old_api.py" → `file_missing:old_api.py`; "until the new API exists" → `file_exists:src/new_api.py`; "until we tag v2.0" → `tag_exists:v2.0`. The rule then ends by itself: the hooks mark it expired and tell you when. |
 | `--enforce` | Only when the rule must be blocked (see "When to block"): a regex of Bash commands to block, e.g. `'\bnpm\b'`. |
 | `--block-edits` | Only when the rule must be blocked and is about files: blocks edits to the rule's `--paths` (it needs `--paths`). |
 

@@ -1,5 +1,5 @@
 {
-  "description": "Shows the project's agreed rules at session start, nudges Claude to record decisions the user states, shows path-scoped rules once per session when work reaches their paths, and blocks commands and edits that break a rule marked for enforcement (--enforce / --block-edits).",
+  "description": "Shows the project's agreed rules at session start (ending rules whose --expires condition happened and pointing out stale paths and commands in CLAUDE.md), nudges Claude to record decisions the user states, shows path-scoped rules once per session when work reaches their paths, and blocks commands and edits that break a rule marked for enforcement (--enforce / --block-edits).",
   "hooks": {
     "SessionStart": [
       {
@@ -19,6 +19,18 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/prompt_nudge.py\"",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/after_git.py\"",
+            "timeout": 15
           }
         ]
       }

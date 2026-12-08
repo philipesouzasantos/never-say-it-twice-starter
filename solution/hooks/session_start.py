@@ -4,10 +4,16 @@
 Claude Code runs this at startup, on resume, after /clear and after
 compaction, and adds what we print to stdout to Claude's context.
 
+Before anything else, rules whose --expires condition happened are marked
+expired (memory.expire_rules), and each one gets a line saying it ended.
+
 Output:
+  - one line per rule that just ended;
   - one line per active global rule (rule, why, who, date, id);
   - one line saying how many active rules are scoped to paths (they are
     shown when work reaches those folders, not here);
+  - up to 5 "Possibly stale" lines: paths and commands in CLAUDE.md,
+    CLAUDE.local.md or the rules that no longer exist (scripts/staleness.py);
   - a short instruction on how to record a new decision.
 With no active rules at all, only the instruction is printed.
 
@@ -55,17 +61,20 @@ def instruction():
     return (
         "To record a new decision the person states, run: "
         f'python3 "{MEMORY_SCRIPT}" add --rule "<the rule>" --why "<the reason>" '
-        '[--paths "<glob>,<glob>"] [--expires branch_merged:<branch>|date:YYYY-MM-DD|file_missing:<path>]'
+        '[--paths "<glob>,<glob>"] [--expires branch_merged:<branch>|date:YYYY-MM-DD|file_missing:<path>|file_exists:<path>|tag_exists:<tag>]'
     )
 
 
-def build_output(rules):
-    """The full text to print, given every rule from the file."""
+def build_output(rules, ended=(), stale=()):
+    """The full text to print, given every rule from the file, the rules
+    that just ended and the stale-instruction lines."""
+    from memory import ended_line
+
     active = [r for r in rules if r.get("status") == "active"]
     global_rules = [r for r in active if not r.get("paths")]
     scoped_count = len(active) - len(global_rules)
 
-    lines = []
+    lines = [ended_line(r) for r in ended]
     if global_rules:
         lines.append("Project rules agreed earlier (never-say-it-twice). Follow them:")
         lines.extend(format_line(r) for r in global_rules)
@@ -75,6 +84,8 @@ def build_output(rules):
             f"{scoped_count} more {noun} only to specific paths; "
             "they are shown when work reaches those folders."
         )
+    if stale:
+        lines.extend(stale)
     if lines:
         lines.append("")
     lines.append(instruction())
@@ -95,11 +106,24 @@ def main():
     except Exception:
         pass  # no or bad input: nothing to clear
     try:
+        from memory import expire_rules
+        ended = expire_rules()
+    except Exception:  # no git, a locked or corrupt file: rules stay as they are
+        ended = []
+    try:
         from memory import load_rules
         rules = load_rules()
     except Exception:  # unreadable or corrupt rules file: never block the session
         rules = []
-    print(build_output(rules))
+    try:
+        from staleness import find_stale
+        stale = find_stale()
+    except Exception:
+        stale = []
+    try:
+        print(build_output(rules, ended, stale))
+    except Exception:
+        print(instruction())
     return 0
 
 

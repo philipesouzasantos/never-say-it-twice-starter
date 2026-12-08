@@ -11,6 +11,9 @@ one rule per line, as JSON. Subcommands:
     allow-once let one blocked action through, approved by the person:
                the exception is valid for 30 minutes and for one tool call
 
+A rule with --expires ends by itself when its condition happens: the hooks
+call expire_rules(), which marks it "expired" with a concrete reason.
+
 Example:
     python3 memory.py add --rule "Do not touch src/legacy" \\
         --why "it will be rewritten in the redesign" --paths "src/legacy/**" \\
@@ -42,9 +45,8 @@ try:
 except ImportError:  # Windows: no file locks, writes are not serialised
     fcntl = None
 
-# Types accepted by --expires (type:value). We only store them here; another
-# script in the plugin decides whether the rule has expired.
-EXPIRY_TYPES = ("branch_merged", "date", "file_missing")
+# Types accepted by --expires (type:value). expire_rules() checks them.
+EXPIRY_TYPES = ("branch_merged", "date", "file_missing", "file_exists", "tag_exists")
 
 # How long an allow-once exception can be used after it was given.
 EXCEPTION_MINUTES = 30
@@ -333,6 +335,174 @@ def find_rule(rules, rule_id):
 
 
 # ---------------------------------------------------------------------------
+# Expiry: rules that end by themselves (--expires)
+# ---------------------------------------------------------------------------
+
+GIT_TIMEOUT = 3  # seconds per git call: hooks must stay fast
+# Refs that count as the main branch, if they exist.
+MAIN_REFS = ("main", "master", "origin/HEAD", "origin/main", "origin/master")
+
+
+def git_run(*args):
+    """(exit code, stdout) of a git command in the project; None if git is
+    missing, times out or cannot run."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", project_dir(), *args],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.returncode, result.stdout.strip()
+
+
+def git_out(*args):
+    """stdout of a git command that succeeded, else None."""
+    result = git_run(*args)
+    return result[1] if result and result[0] == 0 else None
+
+
+def is_ancestor(commit, ref):
+    """True / False, or None if git could not tell."""
+    result = git_run("merge-base", "--is-ancestor", commit, ref)
+    if result is None or result[0] not in (0, 1):
+        return None
+    return result[0] == 0
+
+
+def main_refs():
+    """[(name, ref)] of the main branches that exist. origin/HEAD is named
+    after the branch it points to."""
+    found, seen = [], set()
+    for ref in MAIN_REFS:
+        sha = git_out("rev-parse", "--verify", "-q", ref + "^{commit}")
+        if not sha:
+            continue
+        name = ref
+        if ref == "origin/HEAD":
+            name = git_out("rev-parse", "--abbrev-ref", ref) or ref
+        if name not in seen:
+            seen.add(name)
+            found.append((name, ref))
+    return found
+
+
+def merge_commit(tip, ref):
+    """The commit on ref that brought tip in: a merge with tip as a parent,
+    or tip itself (fast-forward)."""
+    out = git_out("rev-list", "--ancestry-path", "--merges", "--parents", f"{tip}..{ref}")
+    for line in (out or "").splitlines():
+        sha, *parents = line.split()
+        if tip in parents[1:]:
+            return sha
+    return tip
+
+
+def branch_merged_reason(branch, when):
+    """Why a branch counts as merged into the main branch, or None.
+
+    An existing branch is merged if its tip is an ancestor of a main
+    branch, and was not one already when the rule was recorded (a branch
+    just created from main has no work of its own yet). A branch that no
+    longer exists is merged if a merge commit on a main branch, made after
+    the rule, names it.
+    """
+    mains = main_refs()
+    tip = (
+        git_out("rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}")
+        or git_out("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}^{{commit}}")
+    )
+    if tip:
+        for name, ref in mains:
+            if not is_ancestor(tip, ref):
+                continue
+            before = git_out("rev-list", "-1", f"--before={when}", ref)
+            if before is None:
+                continue  # git failed: cannot tell, keep the rule
+            if before and is_ancestor(tip, before) is not False:
+                continue  # already on the main branch when the rule was made
+            short = git_out("rev-parse", "--short", merge_commit(tip, ref))
+            return f"branch {branch} was merged into {name} in commit {short}"
+        return None
+    named = re.compile(rf"(?:^|[\s'\"/]){re.escape(branch)}(?=$|[\s'\"])")
+    for name, ref in mains:
+        out = git_out("log", ref, "--merges", f"--since={when}", "--format=%h %s")
+        for line in (out or "").splitlines():
+            short, _, subject = line.partition(" ")
+            if named.search(subject):
+                return (
+                    f"branch {branch} was merged into {name} in commit {short} "
+                    f"(\"{subject}\")"
+                )
+    return None
+
+
+def expiry_reason(rule, today=None):
+    """Why the rule's expires condition has happened, or None if it has
+    not, or cannot be checked."""
+    expires = rule.get("expires") or {}
+    kind, value = expires.get("type"), expires.get("value")
+    if not kind or not value:
+        return None
+    if kind == "date":
+        end = datetime.date.fromisoformat(value)
+        if (today or datetime.date.today()) > end:  # "until Friday" holds on Friday
+            return f"its end date {value} has passed"
+        return None
+    if kind in ("file_missing", "file_exists"):
+        exists = os.path.exists(os.path.join(project_dir(), value))
+        if kind == "file_missing" and not exists:
+            return f"{value} no longer exists"
+        if kind == "file_exists" and exists:
+            return f"{value} now exists"
+        return None
+    if kind == "tag_exists":
+        sha = git_out("rev-parse", "--verify", "-q", f"refs/tags/{value}^{{commit}}")
+        return f"tag {value} now exists (commit {sha[:7]})" if sha else None
+    if kind == "branch_merged":
+        return branch_merged_reason(value, rule.get("when") or "")
+    return None
+
+
+def expire_rules():
+    """Mark every active rule whose expires condition happened as expired,
+    with expired_reason and expired_at. Returns the rules that ended now.
+
+    A rule whose condition cannot be checked (no git, an error) stays
+    active. Callers in hooks must catch errors: this never decides
+    whether a session starts or a call goes through.
+    """
+    with rules_lock():
+        rules = load_rules()
+        ended = []
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("status") != "active":
+                continue
+            if not rule.get("expires"):
+                continue
+            try:
+                reason = expiry_reason(rule)
+            except Exception:
+                reason = None
+            if reason:
+                rule["status"] = "expired"
+                rule["expired_reason"] = redact(reason)
+                rule["expired_at"] = utc_now()
+                ended.append(rule)
+        if ended:
+            save_rules(rules)
+    return ended
+
+
+def ended_line(rule):
+    """The line Claude gets about a rule that just ended."""
+    return (
+        f"Rule {rule.get('id')} ended: {rule.get('expired_reason')}. "
+        "It no longer applies; tell the user if it comes up."
+    )
+
+
+# ---------------------------------------------------------------------------
 # One-time exceptions (allow-once)
 # ---------------------------------------------------------------------------
 
@@ -425,6 +595,8 @@ def format_rule(rule):
         lines.append(f"    superseded by: {rule['superseded_by']}")
     if rule.get("retired_reason"):
         lines.append(f"    retired: {rule['retired_reason']}")
+    if rule.get("expired_reason"):
+        lines.append(f"    expired: {rule['expired_reason']} (at {rule.get('expired_at')})")
     for exception in rule.get("exceptions") or []:
         lines.append(
             f"    exception approved by {exception.get('who')}: "
