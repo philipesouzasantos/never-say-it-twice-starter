@@ -1,11 +1,14 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Philipe Souza Santos" },
+  "owner": {
+    "name": "Philipe Souza Santos"
+  },
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Gives Claude a project memory: records decisions with who, when and why, ends rules when their condition happens, applies them only where they belong, learns from failed commands, keeps CLAUDE.md free of contradictions and duplicates, and blocks rules that keep being broken.",
+      "version": "1.0.0"
     }
   ]
 }
