@@ -2,7 +2,7 @@
 
 A Claude Code plugin that gives Claude a project memory.
 
-Demo: <link>
+Demo: <https://www.youtube.com/watch?v=fXDhSsmDrHg>
 
 ## What it does
 
