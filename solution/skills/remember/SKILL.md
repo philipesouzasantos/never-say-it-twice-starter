@@ -54,6 +54,9 @@ Always run `python3 "<memory.py>" list` first.
 from the old one (`--why`, `--who`, `--paths`, `--expires`): copy them from
 `list`.
 
+`add` itself refuses a rule that looks like an active one and names it; see
+"Keep instructions clean" for what to do then.
+
 ## When to block
 
 The plugin's guard hook can stop an action before it happens. Only rules
@@ -144,6 +147,56 @@ python3 "<memory.py>" add --kind lesson \
   --why "plain unittest fails with ImportError because modules live in src/" \
   --source "learned from a failed command on 2026-12-08: python3 -m unittest"
 ```
+
+## Keep instructions clean
+
+- **The rules file is the source of truth.** Each rule keeps its why, who
+  and source, which a line in CLAUDE.md does not. Rules that stop being
+  active move to `archive.jsonl` by themselves; `list --all` still shows them.
+- **The plugin never adds lines to CLAUDE.md**, and neither should you when
+  recording a rule: a rule lives in the rules file only.
+- **After `add` or `supersede`,** `memory.py` may print
+  `Check <file>:<line>: "<line>"` for lines of CLAUDE.md, CLAUDE.local.md or
+  `.claude/rules/*.md` about the same subject. Read each one:
+  - it contradicts the new decision: replace that line in place with one
+    short line giving the new instruction;
+  - it repeats the new rule: leave it, or remove it if the person prefers
+    the rules file alone;
+  - it is about something else: leave it.
+  Never leave two instructions that contradict each other.
+- **If `add` refuses because of a similar rule:** read the rule it names.
+  - The new rule replaces it (even if it says the opposite): `supersede <id>`.
+  - It says the same thing: do not record it.
+  - Use `--force` **only** when the two rules are really about different
+    things. If the refusal names a rule about the same subject, the way is
+    `supersede` or not recording it, **never** `--force`.
+- **At session start** a "Possible duplicates" line names two active rules
+  that look alike: merge them with `supersede` (keep the clearer wording,
+  then retire the other, or ask the person if they disagree).
+
+Full example. CLAUDE.md line 4 says `- Use pnpm for installs.`, and the rules
+file has `[r-1a2b3c4d] Use pnpm, not npm.`
+
+> User: "We switched to bun because CI is faster."
+
+```bash
+python3 "<memory.py>" supersede r-1a2b3c4d --rule "Use bun, not pnpm." \
+  --why "CI is faster with bun." \
+  --source "We switched to bun because CI is faster."
+```
+
+Output:
+
+```
+r-9f8e7d6c
+Check CLAUDE.md:4: "- Use pnpm for installs."
+If it contradicts or repeats the new rule, replace that line in place (or remove it); never leave two instructions that contradict each other.
+```
+
+The line contradicts the new rule, so edit CLAUDE.md line 4 in place to
+`- Use bun for installs.` (no new line anywhere else). Then tell the user
+both changes: `Saved r-9f8e7d6c: Use bun, not pnpm (why: CI is faster with
+bun); it replaces r-1a2b3c4d. Updated CLAUDE.md line 4 to "Use bun for installs."`
 
 ## 4. Never store secrets
 

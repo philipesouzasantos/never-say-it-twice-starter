@@ -67,16 +67,23 @@ class ExpiryTestCase(unittest.TestCase):
     def add_rule(self, expires, *extra):
         """A rule with --expires, recorded at RULE_TIME."""
         rule_id = self.memory("add", "--rule", "Do not touch src/legacy", "--why", "redesign",
-                              "--expires", expires, *extra)
+                              "--expires", expires, "--force", *extra)
         self.set_field(rule_id, "when", RULE_TIME)
         return rule_id
 
     def read_rules(self):
-        with open(self.rules_path, encoding="utf-8") as f:
-            return {r["id"]: r for r in map(json.loads, f) if r}
+        """Every rule, active (rules.jsonl) and archived (archive.jsonl)."""
+        rules = []
+        for path in (self.rules_path, os.path.join(os.path.dirname(self.rules_path), "archive.jsonl")):
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    rules += [json.loads(line) for line in f if line.strip()]
+        return {r["id"]: r for r in rules}
 
     def set_field(self, rule_id, field, value):
-        rules = list(self.read_rules().values())
+        """Change a field of an active rule in rules.jsonl."""
+        with open(self.rules_path, encoding="utf-8") as f:
+            rules = [json.loads(line) for line in f if line.strip()]
         for rule in rules:
             if rule["id"] == rule_id:
                 rule[field] = value
@@ -242,7 +249,7 @@ class TestOtherConditions(ExpiryTestCase):
 
     def test_new_types_are_accepted_and_bad_ones_refused(self):
         for value in ("file_exists:src/a.py", "tag_exists:v1"):
-            rule_id = self.memory("add", "--rule", "r", "--why", "w", "--expires", value)
+            rule_id = self.memory("add", "--rule", "r", "--why", "w", "--expires", value, "--force")
             kind, _, val = value.partition(":")
             self.assertEqual(self.read_rules()[rule_id]["expires"], {"type": kind, "value": val})
         self.memory("add", "--rule", "r", "--why", "w", "--expires", "tag_gone:v1", expect=1)

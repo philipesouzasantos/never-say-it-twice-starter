@@ -14,6 +14,8 @@ Output:
     shown when work reaches those folders, not here);
   - up to 5 "Possibly stale" lines: paths and commands in CLAUDE.md,
     CLAUDE.local.md or the rules that no longer exist (scripts/staleness.py);
+  - up to 3 "Possible duplicates" lines: active rules that look alike
+    (scripts/tidy.py), to be merged with supersede;
   - a short instruction on how to record a new decision.
 With no active rules at all, only the instruction is printed.
 
@@ -66,6 +68,16 @@ def instruction():
     )
 
 
+def duplicate_lines(active):
+    """Up to 3 lines about active rules that look like duplicates."""
+    try:
+        from tidy import duplicate_line, find_duplicates
+
+        return [duplicate_line(a, b) for a, b, _ in find_duplicates(active)]
+    except Exception:
+        return []
+
+
 def build_output(rules, ended=(), stale=()):
     """The full text to print, given every rule from the file, the rules
     that just ended and the stale-instruction lines."""
@@ -87,6 +99,7 @@ def build_output(rules, ended=(), stale=()):
         )
     if stale:
         lines.extend(stale)
+    lines.extend(duplicate_lines(active))
     if lines:
         lines.append("")
     lines.append(instruction())

@@ -56,8 +56,13 @@ class GuardTestCase(unittest.TestCase):
         return result.returncode, result.stderr
 
     def read_rules(self):
-        with open(self.rules_path, encoding="utf-8") as f:
-            return {r["id"]: r for r in map(json.loads, f) if r}
+        """Every rule, active (rules.jsonl) and archived (archive.jsonl)."""
+        rules = []
+        for path in (self.rules_path, os.path.join(os.path.dirname(self.rules_path), "archive.jsonl")):
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    rules += [json.loads(line) for line in f if line.strip()]
+        return {r["id"]: r for r in rules}
 
     def add_npm_rule(self):
         return self.memory(

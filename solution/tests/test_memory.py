@@ -55,14 +55,26 @@ class WithTempProject(unittest.TestCase):
             code = memory.main(list(argv))
         return code, out.getvalue().strip(), err.getvalue()
 
+    def files(self):
+        """rules.jsonl and archive.jsonl, those that exist."""
+        paths = (self.rules_path, os.path.join(os.path.dirname(self.rules_path), "archive.jsonl"))
+        return [p for p in paths if os.path.exists(p)]
+
     def read_rules(self):
-        with open(self.rules_path, encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.strip()]
+        """Every rule: archived ones (archive.jsonl) first, then active ones."""
+        rules = []
+        for path in reversed(self.files()):
+            with open(path, encoding="utf-8") as f:
+                rules += [json.loads(line) for line in f if line.strip()]
+        return rules
 
     def read_raw(self):
-        """The file as it is on disk, without parsing the JSON."""
-        with open(self.rules_path, encoding="utf-8") as f:
-            return f.read()
+        """Both files as they are on disk, without parsing the JSON."""
+        text = ""
+        for path in self.files():
+            with open(path, encoding="utf-8") as f:
+                text += f.read()
+        return text
 
 
 class TestAdd(WithTempProject):
@@ -119,7 +131,7 @@ class TestAdd(WithTempProject):
 
     def test_block_edits_is_stored(self):
         self.run_cli("add", "--rule", "r", "--why", "w")
-        self.run_cli("add", "--rule", "r", "--why", "w", "--paths", "src/legacy/**",
+        self.run_cli("add", "--force", "--rule", "r", "--why", "w", "--paths", "src/legacy/**",
                      "--block-edits")
         first, second = self.read_rules()
         self.assertIs(first["block_edits"], False)

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Stores the project's rules: what was agreed, by whom, when and why.
 
-Rules live in <project>/.claude/never-say-it-twice/rules.jsonl,
-one rule per line, as JSON. Subcommands:
+Active rules live in <project>/.claude/never-say-it-twice/rules.jsonl,
+one rule per line, as JSON. A rule that stops being active (superseded,
+retired, expired) moves to archive.jsonl in the same folder; the hooks read
+only rules.jsonl. An old rules.jsonl that still holds inactive rules is
+migrated by itself. Subcommands:
 
     add        create a new rule
     list       show active rules (--all shows every rule)
@@ -10,6 +13,12 @@ one rule per line, as JSON. Subcommands:
     retire     retire a rule and record the reason
     allow-once let one blocked action through, approved by the person:
                the exception is valid for 30 minutes and for one tool call
+
+add refuses a rule that looks like an active one (scripts/tidy.py): use
+supersede <id> if it replaces it, or --force if they really differ. After
+add and supersede, lines of CLAUDE.md, CLAUDE.local.md and
+.claude/rules/*.md about the same subject are printed as "Check ...", for
+Claude to fix; this script never edits them.
 
 add and supersede take --kind decision (the default) or --kind lesson, for
 the right way to do something learned from a failed command; list and the
@@ -85,8 +94,14 @@ def project_dir():
 
 
 def rules_file():
-    """Full path of rules.jsonl."""
+    """Full path of rules.jsonl: the active rules only."""
     return os.path.join(project_dir(), ".claude", "never-say-it-twice", "rules.jsonl")
+
+
+def archive_file():
+    """Full path of archive.jsonl: rules that are no longer active
+    (superseded, retired, expired), kept as history. Hooks never read it."""
+    return os.path.join(os.path.dirname(rules_file()), "archive.jsonl")
 
 
 # ---------------------------------------------------------------------------
@@ -149,18 +164,48 @@ def clear_shown(session_id):
 # Reading and writing
 # ---------------------------------------------------------------------------
 
-def load_rules():
-    """Read every rule from the file. Missing file = empty list."""
-    path = rules_file()
+def read_jsonl(path):
+    """Every JSON line of a file. Missing file = empty list."""
     if not os.path.exists(path):
         return []
-    rules = []
+    items = []
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line:  # skip blank lines
-                rules.append(json.loads(line))
-    return rules
+                items.append(json.loads(line))
+    return items
+
+
+def write_jsonl(path, items):
+    """Rewrite a whole file atomically: a temporary file, then os.replace,
+    so a program that dies halfway leaves the old file intact."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        for item in items:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    os.replace(tmp_path, path)
+
+
+def load_rules():
+    """The rules in rules.jsonl: the active ones (an old file not migrated
+    yet may still hold others; callers check the status)."""
+    return read_jsonl(rules_file())
+
+
+def load_archive():
+    """The rules in archive.jsonl, oldest first."""
+    return read_jsonl(archive_file())
+
+
+def load_all_rules():
+    """Active and archived rules, each once (a rule in both files after a
+    crash between the two writes counts once, as archived)."""
+    archived = load_archive()
+    seen = {r.get("id") for r in archived if isinstance(r, dict)}
+    active = [r for r in load_rules() if not (isinstance(r, dict) and r.get("id") in seen)]
+    return archived + active
 
 
 def append_rule(rule):
@@ -192,20 +237,34 @@ def rules_lock():
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def save_rules(rules):
-    """Rewrite the whole file (used by supersede and retire).
+def is_active(rule):
+    return not isinstance(rule, dict) or rule.get("status") == "active"
 
-    Writes to a temporary file first and then renames it with
-    os.replace, which is atomic: if the program dies halfway, the old
-    file stays intact.
+
+def save_rules(rules):
+    """Save the rules: the active ones to rules.jsonl, the others moved to
+    the end of archive.jsonl. Call it under rules_lock().
+
+    The archive is written first, then rules.jsonl, both atomically: if the
+    program dies in between, a rule is in both files rather than in none,
+    and load_all_rules() counts it once.
     """
-    path = rules_file()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        for rule in rules:
-            f.write(json.dumps(rule, ensure_ascii=False) + "\n")
-    os.replace(tmp_path, path)
+    active = [r for r in rules if is_active(r)]
+    leaving = [r for r in rules if not is_active(r)]
+    if leaving:
+        archived = load_archive()
+        ids = {r.get("id") for r in leaving}
+        archived = [r for r in archived if r.get("id") not in ids] + leaving
+        write_jsonl(archive_file(), archived)
+    write_jsonl(rules_file(), active)
+
+
+def migrate_rules():
+    """Move inactive rules left in an old rules.jsonl to archive.jsonl.
+    Call it under rules_lock(). Does nothing when there are none."""
+    rules = load_rules()
+    if any(not is_active(r) for r in rules):
+        save_rules(rules)
 
 
 # ---------------------------------------------------------------------------
@@ -336,10 +395,16 @@ def make_rule(args):
 
 
 def find_rule(rules, rule_id):
-    """Find the rule by id, or raise an error."""
+    """Find the rule by id, or raise an error (saying so if it is archived)."""
     for rule in rules:
         if rule["id"] == rule_id:
             return rule
+    for rule in load_archive():
+        if rule.get("id") == rule_id:
+            raise UsageError(
+                f"rule {rule_id} is not active (status: {rule.get('status')}); "
+                "it is kept in archive.jsonl"
+            )
     raise UsageError(f"rule {rule_id} not found")
 
 
@@ -483,6 +548,7 @@ def expire_rules():
     """
     with rules_lock():
         rules = load_rules()
+        migrate = any(not is_active(r) for r in rules)
         ended = []
         for rule in rules:
             if not isinstance(rule, dict) or rule.get("status") != "active":
@@ -498,7 +564,7 @@ def expire_rules():
                 rule["expired_reason"] = redact(reason)
                 rule["expired_at"] = utc_now()
                 ended.append(rule)
-        if ended:
+        if ended or migrate:
             save_rules(rules)
     return ended
 
@@ -560,14 +626,45 @@ def exception_status(exception, now=None):
 # Subcommands
 # ---------------------------------------------------------------------------
 
+def duplicate_message(rule, other, reason):
+    return (
+        f"a similar active rule exists ({reason}):\n"
+        f"    [{other['id']}] {other.get('rule')}\n"
+        f"  If the new rule replaces it: python3 \"{os.path.abspath(__file__)}\" "
+        f"supersede {other['id']} --rule ... --why ...\n"
+        "  If it says the same thing: do not record it.\n"
+        "  Only if they are really about different things: run add again with --force."
+    )
+
+
+def print_instruction_checks(rule):
+    """Point out lines of CLAUDE.md and friends about the rule's subject.
+    Never fails the command: the rule is already saved."""
+    try:
+        from tidy import check_lines, instruction_lines
+
+        text = check_lines(instruction_lines(rule, project_dir()))
+        if text:
+            print(text)
+    except Exception:
+        pass
+
+
 def cmd_add(args):
     rule = make_rule(args)
+    if not args.force:
+        from tidy import first_similar
+
+        hit = first_similar(rule, load_rules())
+        if hit:
+            raise UsageError(duplicate_message(rule, *hit))
     append_rule(rule)
     print(rule["id"])
+    print_instruction_checks(rule)
 
 
 def cmd_list(args):
-    rules = load_rules()
+    rules = load_all_rules() if args.all else load_rules()
     if not args.all:
         rules = [r for r in rules if r["status"] == "active"]
     if not rules:
@@ -633,8 +730,9 @@ def cmd_supersede(args):
     old["superseded_by"] = new["id"]
     old["superseded_at"] = new["when"]
     rules.append(new)
-    save_rules(rules)
+    save_rules(rules)  # the old rule moves to archive.jsonl
     print(new["id"])
+    print_instruction_checks(new)
 
 
 def cmd_retire(args):
@@ -699,6 +797,10 @@ def build_parser():
 
     p_add = sub.add_parser("add", help="create a rule")
     add_rule_arguments(p_add)
+    p_add.add_argument(
+        "--force", action="store_true",
+        help="record it even if a similar active rule exists",
+    )
     p_add.set_defaults(func=cmd_add)
 
     p_list = sub.add_parser("list", help="show active rules")
@@ -729,6 +831,11 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        try:
+            with rules_lock():
+                migrate_rules()  # an old rules.jsonl with inactive rules
+        except (OSError, ValueError):
+            pass  # list still works; commands that save will report errors
         if args.command == "list":
             args.func(args)
         else:
