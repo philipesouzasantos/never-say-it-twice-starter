@@ -10,6 +10,10 @@ Claude Code sends, on standard input, a JSON with the user's message in the
   - a decision or convention ("from now on", "we agreed", "don't ... until"...):
     the reminder asks Claude to record it with the remember skill.
 
+Quoted text does not count: words between double quotes ("..." or the
+typographic kind), inside backticks or code fences, or on lines that start
+with > are the user citing something, not saying it.
+
 The first group wins when both appear. The reminder is at most 3 lines;
 Claude Code adds it to Claude's context. With no match we print nothing.
 
@@ -70,9 +74,29 @@ DECISION_PATTERNS = [re.compile(rf"\b{p}\b", re.IGNORECASE) for p in _PHRASES] +
 ]
 
 
+# Quoted text, removed before matching. Fences come before single backticks.
+QUOTED_PATTERNS = [
+    re.compile(r"```.*?```", re.DOTALL),
+    re.compile(r"`[^`]*`"),
+    re.compile(r'"[^"]*"'),
+    re.compile(r"“[^”]*”"),
+]
+QUOTE_LINE = re.compile(r"^[ \t]*>.*$", re.MULTILINE)
+
+
+def strip_quoted(prompt):
+    """The prompt without quoted text: lines starting with >, code fences,
+    `...` and "..." (also “...”). An unclosed quote is left as it is."""
+    text = QUOTE_LINE.sub(" ", prompt)
+    for pattern in QUOTED_PATTERNS:
+        text = pattern.sub(" ", text)
+    return text
+
+
 def _first_match(patterns, prompt):
     if not isinstance(prompt, str):
         return None
+    prompt = strip_quoted(prompt)
     for pattern in patterns:
         match = pattern.search(prompt)
         if match:

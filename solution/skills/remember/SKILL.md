@@ -68,7 +68,11 @@ just shown to Claude.
   - If it is written only in CLAUDE.md, `add` it with the blocking flag and
     `--source` quoting that CLAUDE.md line.
 - **A command** (npm, `git push --force`, a deploy script): use
-  `--enforce '<regex>'`. The regex is searched in the whole Bash command.
+  `--enforce '<regex>'`. The regex is searched in each part of the Bash
+  command (split on `|`, `&&`, `||`, `;`) as it runs: quoted strings and
+  heredoc bodies are left out, so `git commit -m "remove npm"` is not an npm
+  call, while commands in `$(...)`, backticks, `bash -c '...'` and `eval`
+  are still checked.
 - **Files or folders:** use `--block-edits` with `--paths`.
 
 Writing the `--enforce` regex:
@@ -79,6 +83,9 @@ Writing the `--enforce` regex:
 - Keep it narrow: block the exact thing the user objected to, not a whole
   family of commands. `\bgit\s+push\s+(-f|--force)\b` blocks force pushes,
   not every push.
+- Match the command words, not quoted arguments: the text inside quotes is
+  not searched, so a regex that needs `"main"` in `git push origin "main"`
+  will not match.
 - Wrap it in single quotes in the shell, so `\b` reaches `memory.py` unchanged.
 
 After recording it, confirm to the user that next time the action will be

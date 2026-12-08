@@ -4,8 +4,10 @@
 Claude Code sends, on standard input, a JSON describing the tool call that
 is about to happen. Two kinds of rule can block it:
 
-  - Bash: an active rule with "enforce" (a regex) whose regex matches the
-    command. Also, an active rule with "block_edits": true when a word of
+  - Bash: an active rule with "enforce" (a regex) whose regex matches a
+    part of the command that runs (see executed_parts): the text of quoted
+    strings and heredoc bodies is left out, so a commit message that says
+    "npm" is not an npm call; $(...) and `...` are still checked. Also, an active rule with "block_edits": true when a word of
     the command (a relative or absolute path inside the project, or a glob)
     names a protected path, unless the command is read-only (see
     is_read_only): sed -i, >, rm, mv and so on must not get around the
@@ -298,6 +300,232 @@ def protected_paths_in_command(tokens, rules, cwd, project):
     return hits, first
 
 
+# ---------------------------------------------------------------------------
+# Bash: the text that runs (for "enforce" regexes)
+# ---------------------------------------------------------------------------
+
+# Programs that run their quoted argument as a command (bash -c '...').
+SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "eval"}
+# Programs that run the program named after them (sudo bash -c '...').
+PREFIX_PROGRAMS = {"sudo", "env", "command", "exec", "nohup", "time", "nice"}
+WORD_ENDS = " \t\n;|&<>()"
+
+
+class Unparsable(Exception):
+    """The command has an unclosed quote, substitution or heredoc word."""
+
+
+def _runs_shell(executed):
+    """True if a part hands its quoted argument to a shell (bash -c, eval)."""
+    words = executed.split()
+    while words and (
+        re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])
+        or os.path.basename(words[0]) in PREFIX_PROGRAMS
+        or words[0].startswith("-")
+    ):
+        words.pop(0)
+    return bool(words) and os.path.basename(words[0]) in SHELL_PROGRAMS
+
+
+def _double_quoted(text, i, out):
+    """Read a "..." string whose content starts at i. Commands in $(...) or
+    `...` inside it go to out. Returns (index after the closing ", content)."""
+    chars = []
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            chars.append(text[i:i + 2])
+            i += 2
+        elif c == '"':
+            return i + 1, "".join(chars)
+        elif text.startswith("$(", i):
+            i = _scan(text, i + 2, ")", out)
+            chars.append("$()")
+        elif c == "`":
+            i = _scan(text, i + 1, "`", out)
+            chars.append("``")
+        else:
+            chars.append(c)
+            i += 1
+    raise Unparsable()
+
+
+def _heredoc_word(text, i):
+    """Read the word after << (and an optional -). Returns
+    (index after it, (delimiter, quoted, strip_tabs))."""
+    strip = text.startswith("-", i)
+    if strip:
+        i += 1
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    start = i
+    quote = None
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "\\":
+            i += 1
+        elif c in WORD_ENDS:
+            break
+        i += 1
+    if quote:
+        raise Unparsable()
+    word = text[start:i]
+    delimiter = re.sub(r"[\\'\"]", "", word)
+    if not delimiter:
+        raise Unparsable()
+    return i, (delimiter, word != delimiter, strip)
+
+
+def _skip_heredoc(text, i, heredoc, out):
+    """Skip a heredoc body starting at i, up to its delimiter line. In an
+    unquoted body (<<EOF) the shell still runs $(...) and `...`: those go
+    to out. Returns the index after the delimiter line."""
+    delimiter, quoted, strip = heredoc
+    while i < len(text):
+        end = text.find("\n", i)
+        end = len(text) if end < 0 else end
+        line = text[i:end]
+        if (line.lstrip("\t") if strip else line) == delimiter:
+            return end + 1
+        if not quoted:
+            _substitutions_in(line, out)
+        i = end + 1
+    return len(text)
+
+
+def _substitutions_in(line, out):
+    """Send the commands in $(...) and `...` of a line of plain text to out."""
+    i = 0
+    while i < len(line):
+        if line[i] == "\\":
+            i += 2
+        elif line.startswith("$(", i):
+            i = _scan(line, i + 2, ")", out)
+        elif line[i] == "`":
+            i = _scan(line, i + 1, "`", out)
+        else:
+            i += 1
+
+
+def _scan(text, i, stop, out, arithmetic=False):
+    """Read commands from i up to stop (")" or "`"), or to the end if stop
+    is None. In arithmetic ($((...)) or ((...))), << is a shift, not a
+    heredoc. Each part (split on |, &&, ||, ;, & and new lines) goes to out
+    as the text that runs: quoted strings become "" or '', heredoc bodies
+    and comments are left out, and commands in $(...) and `...` become parts
+    of their own. Returns the index after stop."""
+    current, quoted, heredocs = [], [], []
+    depth = 0
+
+    def end_part():
+        executed = "".join(current).strip()
+        if executed:
+            out.append(executed)
+            if _runs_shell(executed):
+                for string in quoted:
+                    _scan(string, 0, None, out)
+        current.clear()
+        quoted.clear()
+
+    while i < len(text):
+        c = text[i]
+        if stop == "`" and c == "`":
+            end_part()
+            return i + 1
+        if stop == ")" and c == ")" and depth == 0:
+            end_part()
+            return i + 1
+        if c == "\\":
+            current.append(text[i:i + 2])
+            i += 2
+        elif c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                raise Unparsable()
+            quoted.append(text[i + 1:end])
+            current.append("''")
+            i = end + 1
+        elif c == '"':
+            i, string = _double_quoted(text, i + 1, out)
+            quoted.append(string)
+            current.append('""')
+        elif text.startswith("$((", i) or (
+            text.startswith("((", i) and (not current or current[-1][-1:] in WORD_ENDS)
+        ):
+            start = i + 3 if c == "$" else i + 2
+            i = _scan(text, start, ")", out, arithmetic=True)
+            if not text.startswith(")", i):
+                raise Unparsable()
+            i += 1
+            current.append("$(())")
+        elif text.startswith("$(", i):
+            i = _scan(text, i + 2, ")", out)
+            current.append("$()")
+        elif c == "`":
+            i = _scan(text, i + 1, "`", out)
+            current.append("``")
+        elif c == "#" and (not current or current[-1][-1:] in WORD_ENDS):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end  # a comment: nothing runs
+        elif text.startswith("<<<", i):
+            current.append("<<<")
+            i += 3
+        elif text.startswith("<<", i) and not arithmetic:
+            i, heredoc = _heredoc_word(text, i + 2)
+            heredocs.append(heredoc)
+            current.append("<<" + heredoc[0])
+        elif c == "\n":
+            end_part()
+            i += 1
+            for heredoc in heredocs:
+                i = _skip_heredoc(text, i, heredoc, out)
+            heredocs.clear()
+        elif text.startswith(("&&", "||", "|&"), i):
+            end_part()
+            i += 2
+        elif c in "|;" or (
+            c == "&" and (not current or current[-1][-1:] not in "<>")
+            and not text.startswith(">", i + 1)
+        ):
+            end_part()
+            i += 1
+        else:
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            current.append(c)
+            i += 1
+    if stop:
+        raise Unparsable()
+    end_part()
+    return i
+
+
+def executed_parts(command):
+    """The parts of a command that the shell runs, as text to match an
+    "enforce" regex against.
+
+    git commit -m "remove npm" gives git commit -m "", and a heredoc body
+    is left out, so words that are only written down do not count. A
+    command inside $(...) or `...` (also inside "...") is a part of its
+    own, and so is the quoted argument of bash -c, sh -c or eval. If the
+    command cannot be read (an unclosed quote), the whole command is the
+    only part, so nothing slips through.
+    """
+    out = []
+    try:
+        _scan(command, 0, None, out)
+    except (Unparsable, IndexError):
+        return [command]
+    return out
+
+
 def find_violations(data, rules, project):
     """Return (hits, target, kind): the active rules this tool call breaks,
     what it acts on (the command, or a project-relative path), and the kind
@@ -324,12 +552,13 @@ def find_violations(data, rules, project):
                 tokens = [w for p in others for w in p]
                 command = " ; ".join(shlex.join(p) for p in others)
         hits = []
+        executed = executed_parts(command) if command else []
         for rule in active:
             pattern = rule.get("enforce")
-            if not pattern or not command:
+            if not pattern:
                 continue
             try:
-                if re.search(pattern, command):
+                if any(re.search(pattern, part) for part in executed):
                     hits.append(rule)
             except re.error:
                 continue  # a broken regex skips only its own rule

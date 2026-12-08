@@ -124,6 +124,32 @@ class TestRepeatDetector(unittest.TestCase):
             self.assertIsNone(find_repeat_phrase(prompt), prompt)
 
 
+class TestQuotedText(unittest.TestCase):
+    """Phrases the user only cites do not count."""
+
+    def test_quoted_phrases_are_ignored(self):
+        for prompt in (
+            'Commit this. It was tested: when I said "I told you again", it worked.',
+            "Commit this. It was tested: when I said \u201cI told you again\u201d, it worked.",
+            "The test sends `I told you again` and checks the output.",
+            "Here is the log:\n```\nI told you again, never use npm\n```\nlooks fine",
+            "> I told you again, never use npm\nThis message triggered the hook.",
+            "  > you keep doing this\nok",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(find_repeat_phrase(prompt))
+                self.assertIsNone(find_decision_phrase(prompt))
+
+    def test_unquoted_phrases_still_count(self):
+        self.assertIsNotNone(find_repeat_phrase("I told you again, no npm!"))
+        self.assertIsNotNone(find_repeat_phrase('I said "pnpm", I told you'))
+        self.assertIsNotNone(find_repeat_phrase("> quoted\nyou keep doing this"))
+        self.assertIsNotNone(find_decision_phrase('From now on, say "done" at the end'))
+
+    def test_an_unclosed_quote_hides_nothing(self):
+        self.assertIsNotNone(find_repeat_phrase('he wrote "I told you again'))
+
+
 class TestHookProcess(unittest.TestCase):
     """The hook run as Claude Code runs it."""
 
@@ -161,6 +187,12 @@ class TestHookProcess(unittest.TestCase):
         for text in ("supersede <id>", "CLAUDE.md", "--source", "--enforce",
                      "--block-edits", "--paths", "next time the action will be blocked"):
             self.assertIn(text, out)
+
+    def test_quoted_repeat_prints_nothing(self):
+        prompt = 'Commit this. It was tested: when I said "I told you again", it worked.'
+        self.assertEqual(self.run_hook(json.dumps({"prompt": prompt})), "")
+        out = self.run_hook(json.dumps({"prompt": "I told you again, no npm!"}))
+        self.assertIn("repeating a rule that was broken", out)
 
     def test_task_prints_nothing(self):
         self.assertEqual(self.run_hook(json.dumps({"prompt": "run the tests"})), "")

@@ -90,6 +90,44 @@ class TestBash(GuardTestCase):
         self.memory("add", "--rule", "Use pnpm", "--why", "lockfile")
         self.assertEqual(self.guard("Bash", command="npm install")[0], 0)
 
+    def test_enforce_ignores_quoted_text_and_heredocs(self):
+        self.add_npm_rule()
+        for command in (
+            'git commit -m "remove npm references"',
+            "git commit -m 'no npm here'",
+            "cat > notes.md <<'EOF'\nWe use pnpm, no npm.\nEOF",
+            "cat <<EOF\nno npm\nEOF\nls",
+            "git commit -F - <<-EOF\n\tno npm\n\tEOF",
+            "git commit -m \"$(cat <<'EOF'\nDrop npm (use pnpm)\nEOF\n)\"",
+            "grep -rn 'npm' src | wc -l",
+            "echo done # npm is gone",
+        ):
+            with self.subTest(command=command):
+                code, err = self.guard("Bash", command=command)
+                self.assertEqual((code, err), (0, ""))
+
+    def test_enforce_checks_what_runs(self):
+        self.add_npm_rule()
+        for command in (
+            "npm install",
+            "echo $(npm -v)",
+            'echo "$(npm -v)"',
+            "echo `npm -v`",
+            'git commit -m "x" && npm publish',
+            "ls | npm ci",
+            "true; npm test",
+            "true || npm test",
+            "cat <<EOF\n$(npm -v)\nEOF",
+            "cat <<'EOF'\nno npm\nEOF\nnpm install",
+            "echo $((1<<2))\nnpm install",
+            "bash -c 'npm install'",
+            'sudo sh -c "npm install"',
+            "eval 'npm install'",
+            'echo "unclosed npm',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.guard("Bash", command=command)[0], 2)
+
     def test_broken_regex_skips_only_that_rule(self):
         self.add_npm_rule()
         with open(self.rules_path, "a", encoding="utf-8") as f:
