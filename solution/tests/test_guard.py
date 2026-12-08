@@ -275,7 +275,29 @@ class TestBashOnProtectedPaths(GuardTestCase):
         for command in (
             "cat src/legacy/old.py 2>/dev/null > src/legacy/new.py",
             "grep x src/app.py > src/legacy/old.py 2>/dev/null",
-            "cat src/legacy/old.py 2>&1",
+        ):
+            with self.subTest(command=command):
+                self.assertBlocked(command)
+
+    def test_file_descriptor_redirects_are_not_writes(self):
+        for command in (
+            "head src/legacy/old.py 2>&1",
+            "cat src/legacy/old.py >&2",
+            "cat src/legacy/old.py 2>&-",
+            "grep -n x src/legacy/old.py 2>&1 | head",
+            "head src/app.py; echo ---; ls src/legacy",
+            "echo src/legacy/old.py",
+            "printf '%s\\n' src/legacy/old.py",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+        for command in (
+            "cat src/app.py 2> src/legacy/err.log",
+            "cat src/app.py &> src/legacy/f",
+            "cat src/app.py >& src/legacy/f",
+            "head src/legacy/old.py 2>&1 > src/legacy/copy.py",
+            "echo x > src/legacy/old.py",
+            "printf x >> src/legacy/old.py",
         ):
             with self.subTest(command=command):
                 self.assertBlocked(command)
@@ -437,6 +459,185 @@ class TestMessageAndCounting(GuardTestCase):
         self.assertEqual((rules[first]["violations"], rules[second]["violations"]), (1, 1))
 
 
+class TestAllowOnce(GuardTestCase):
+    """memory.py allow-once lets one blocked call through, once."""
+
+    def setUp(self):
+        super().setUp()
+        self.legacy_id = self.add_legacy_rule()
+        self.npm_id = self.add_npm_rule()
+
+    def run_hook(self, tool, **tool_input):
+        """Run the hook; return (exit code, stdout, stderr)."""
+        payload = {"cwd": self.project, "tool_name": tool, "tool_input": tool_input}
+        result = subprocess.run(
+            [sys.executable, HOOK], input=json.dumps(payload),
+            capture_output=True, text=True, env=self.env,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def allow_once(self, rule_id, reason="Ana said: just do it this time"):
+        return self.memory("allow-once", rule_id, "--reason", reason)
+
+    def exceptions(self, rule_id):
+        return self.read_rules()[rule_id].get("exceptions") or []
+
+    def edit(self):
+        return self.run_hook("Edit", file_path=self.legacy_file(),
+                             old_string="a", new_string="b")
+
+    def test_an_edit_passes_once(self):
+        self.assertIn("one action allowed", self.allow_once(self.legacy_id))
+        code, out, err = self.edit()
+        self.assertEqual((code, err), (0, ""))
+        context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"Allowed once by an exception to rule {self.legacy_id}, approved by ", context)
+        self.assertIn("'Ana said: just do it this time'", context)
+        self.assertIn("The exception is now used up and the rule still applies.", context)
+        self.assertNotIn("permissionDecision", out)
+        [exception] = self.exceptions(self.legacy_id)
+        self.assertTrue(exception["used"])
+        self.assertEqual(exception["used_on"], "src/legacy/old.py")
+        self.assertIn("used_at", exception)
+        self.assertEqual(self.read_rules()[self.legacy_id]["violations"], 0)
+        # Used up: the next edit is blocked again and counted.
+        self.assertEqual(self.edit()[0], 2)
+        self.assertEqual(self.read_rules()[self.legacy_id]["violations"], 1)
+
+    def test_a_command_passes_once(self):
+        self.allow_once(self.npm_id)
+        self.assertEqual(self.run_hook("Bash", command="npm install")[0], 0)
+        self.assertEqual(self.exceptions(self.npm_id)[0]["used_on"], "npm install")
+        self.assertEqual(self.run_hook("Bash", command="npm install")[0], 2)
+
+    def test_one_exception_per_call(self):
+        self.allow_once(self.npm_id)
+        self.allow_once(self.npm_id)
+        self.assertEqual(self.run_hook("Bash", command="npm ci")[0], 0)
+        self.assertEqual([e["used"] for e in self.exceptions(self.npm_id)], [True, False])
+        self.assertEqual(self.run_hook("Bash", command="npm ci")[0], 0)
+        self.assertEqual(self.run_hook("Bash", command="npm ci")[0], 2)
+
+    def set_exception_time(self, rule_id, minutes_ago):
+        import datetime
+        when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+        with open(self.rules_path, encoding="utf-8") as f:
+            rules = [json.loads(line) for line in f if line.strip()]
+        for rule in rules:
+            for exception in rule.get("exceptions") or []:
+                if rule["id"] == rule_id:
+                    exception["when"] = when.isoformat(timespec="seconds")
+        with open(self.rules_path, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rules)
+
+    def test_an_expired_exception_blocks(self):
+        self.allow_once(self.legacy_id)
+        self.set_exception_time(self.legacy_id, 31)
+        self.assertEqual(self.edit()[0], 2)
+        self.assertFalse(self.exceptions(self.legacy_id)[0]["used"])  # kept as history
+
+    def test_an_exception_within_30_minutes_passes(self):
+        self.allow_once(self.legacy_id)
+        self.set_exception_time(self.legacy_id, 29)
+        self.assertEqual(self.edit()[0], 0)
+
+    def test_no_exception_is_used_while_another_rule_still_blocks(self):
+        install_id = self.memory("add", "--rule", "No installs", "--why", "frozen deps",
+                                 "--enforce", r"\binstall\b")
+        self.allow_once(self.npm_id)
+        code, _, err = self.run_hook("Bash", command="npm install")
+        self.assertEqual(code, 2)
+        self.assertIn(install_id, err)
+        self.assertFalse(self.exceptions(self.npm_id)[0]["used"])
+        # With an exception for both rules, the call goes through.
+        self.allow_once(install_id)
+        self.assertEqual(self.run_hook("Bash", command="npm install")[0], 0)
+        self.assertTrue(self.exceptions(self.npm_id)[0]["used"])
+        self.assertTrue(self.exceptions(install_id)[0]["used"])
+
+    def test_refused_for_inactive_or_non_blocking_rules(self):
+        self.memory("retire", self.legacy_id, "--reason", "rewritten")
+        plain_id = self.memory("add", "--rule", "Use tabs", "--why", "linter")
+        for rule_id, message in ((self.legacy_id, "is not active"),
+                                 (plain_id, "blocks nothing"),
+                                 ("r-00000000", "not found")):
+            with self.subTest(rule_id=rule_id):
+                result = subprocess.run(
+                    [sys.executable, MEMORY, "allow-once", rule_id, "--reason", "x"],
+                    capture_output=True, text=True, env=self.env,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+        self.assertNotIn("exceptions", self.read_rules()[plain_id])
+
+    def test_allow_once_changes_nothing_else(self):
+        before = self.read_rules()
+        self.allow_once(self.npm_id)
+        after = self.read_rules()
+        [exception] = after[self.npm_id].pop("exceptions")
+        self.assertEqual(after, before)
+        self.assertEqual(set(exception), {"reason", "who", "when", "used"})
+        self.assertIs(exception["used"], False)
+
+    def test_list_shows_each_exception_status(self):
+        self.allow_once(self.npm_id, "first")
+        self.allow_once(self.npm_id, "second")
+        self.run_hook("Bash", command="npm ci")  # uses "first"
+        self.allow_once(self.legacy_id, "third")
+        self.set_exception_time(self.legacy_id, 45)
+        out = self.memory("list")
+        self.assertRegex(out, r"'first' \(used at \S+ on npm ci\)")
+        self.assertRegex(out, r"'second' \(pending until \d\d:\d\d UTC\)")
+        self.assertIn("'third' (expired, not used)", out)
+
+    def test_if_the_exception_cannot_be_marked_used_the_call_is_blocked(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root can write to read-only folders")
+        self.allow_once(self.legacy_id)
+        folder = os.path.dirname(self.rules_path)
+        os.chmod(folder, 0o500)  # save_rules cannot write its temporary file
+        try:
+            self.assertEqual(self.edit()[0], 2)
+        finally:
+            os.chmod(folder, 0o700)
+        self.assertFalse(self.exceptions(self.legacy_id)[0]["used"])
+
+    def test_two_calls_at_once_use_one_exception(self):
+        self.allow_once(self.npm_id)
+        payload = json.dumps({"cwd": self.project, "tool_name": "Bash",
+                              "tool_input": {"command": "npm install"}})
+        procs = [
+            subprocess.Popen([sys.executable, HOOK], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             text=True, env=self.env)
+            for _ in range(6)
+        ]
+        for proc in procs:  # every hook gets its input before any is waited on
+            proc.stdin.write(payload)
+        for proc in procs:
+            proc.stdin.close()
+        codes = sorted(proc.wait() for proc in procs)
+        self.assertEqual(codes, [0, 2, 2, 2, 2, 2])
+        self.assertEqual(self.read_rules()[self.npm_id]["violations"], 5)
+
+    def test_block_message_offers_allow_once_retire_and_supersede(self):
+        _, _, err = self.edit()
+        command = f'python3 "{MEMORY}" allow-once {self.legacy_id} --reason'
+        self.assertIn(command, err)
+        self.assertIn("retry once", err)
+        self.assertIn("a rule being in the way is not their approval", err)
+        self.assertIn(f'python3 "{MEMORY}" retire {self.legacy_id} --reason', err)
+        self.assertIn("supersede it, keeping who, source, paths, expires", err)
+        self.assertIn("Never retire a rule and record it again to get past a block", err)
+        # The allow-once command in the message itself is never blocked.
+        line = next(l.strip() for l in err.splitlines() if " allow-once " in l)
+        line = line.replace("<the person's words>", "Ana: go ahead, src/legacy/old.py")
+        self.assertEqual(self.run_hook("Bash", command=line)[0], 0)
+        # Run as the message says, it records the exception and the retry passes.
+        subprocess.run(line, shell=True, check=True, capture_output=True, env=self.env)
+        self.assertEqual(self.edit()[0], 0)
+
+
 class TestScopedRules(GuardTestCase):
     """Rules with paths are shown, without blocking, the first time in a
     session that work reaches their paths."""
@@ -570,8 +771,7 @@ class TestScopedRules(GuardTestCase):
         self.assertIsNotNone(self.context("Read", file_path=self.legacy_file()))
 
     def test_an_unwritable_state_shows_the_rule_every_time(self):
-        with open(os.path.join(self.tmp, "never-say-it-twice"), "w") as f:
-            f.write("a file where the folder should be")
+        os.makedirs(self.state_file())  # a folder where the file should be
         self.assertIsNotNone(self.context("Read", file_path=self.legacy_file()))
         self.assertIsNotNone(self.context("Read", file_path=self.legacy_file()))
 
@@ -580,7 +780,8 @@ class TestScopedRules(GuardTestCase):
             code, out, _ = self.run_hook("Read", session="../../", file_path=self.legacy_file())
             self.assertEqual(code, 0)
             self.assertIn(self.legacy_id, out)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "never-say-it-twice")))
+        folder = os.path.join(self.tmp, "never-say-it-twice")
+        self.assertEqual([f for f in os.listdir(folder) if f.endswith(".json")], [])
 
     def test_session_start_after_compact_or_clear_shows_rules_again(self):
         session_start = os.path.join(PLUGIN_ROOT, "hooks", "session_start.py")

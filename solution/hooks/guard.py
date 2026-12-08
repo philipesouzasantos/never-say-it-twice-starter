@@ -26,7 +26,10 @@ If that file cannot be read, the rule is shown again.
 
 To block, the hook prints the reason to stderr and exits with code 2:
 Claude Code cancels the call and shows Claude the message. Each block adds
-1 to the rule's "violations" and records "last_violation". A blocked call
+1 to the rule's "violations" and records "last_violation", unless every
+rule that would block has an allow-once exception the person approved
+(memory.py allow-once): then the call goes through once, the exceptions
+are marked used, and Claude is told so. A blocked call
 gets no additionalContext: other new path-scoped rules for the same path
 are added to the block message instead, and all of them count as shown.
 
@@ -58,7 +61,7 @@ EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # Bash: the only programs that count as read-only. Anything else is a write.
 READ_ONLY_PROGRAMS = {
     "cat", "less", "head", "tail", "grep", "rg", "ls", "wc", "diff", "file",
-    "stat", "sed", "find", "git",
+    "stat", "sed", "find", "git", "echo", "printf",
 }
 READ_ONLY_GIT = {"log", "show", "diff", "blame", "status"}
 # find actions that delete, run commands or write files.
@@ -155,10 +158,17 @@ def split_parts(tokens):
 
 
 def writes_output(words):
-    """True if the part redirects output to anything but /dev/null."""
+    """True if the part redirects output to a file other than /dev/null.
+
+    Duplicating or closing a file descriptor is not a write: >& or <&
+    followed by a number or by - (2>&1, >&2, 2>&-). > f, >> f, 2> f,
+    &> f and >& f (both outputs to a file) are writes.
+    """
     for i, word in enumerate(words):
         if word and set(word) <= set("<>&") and ">" in word:
             target = words[i + 1] if i + 1 < len(words) else ""
+            if word == ">&" and (target.isdigit() or target == "-"):
+                continue  # 2>&1, >&2, 2>&-: a file descriptor, not a file
             if target != "/dev/null":
                 return True
     return False
@@ -215,9 +225,10 @@ def is_read_only(parts):
     """True only if every part of the command is on the read-only list.
 
     Each part must start with cat, less, head, tail, grep, rg, ls, wc,
-    diff, file, stat, sed (without -i), find (without -delete or -exec) or
-    git log/show/diff/blame/status, with no output redirection (> or >>)
-    except to /dev/null. Anything else counts as a write.
+    diff, file, stat, echo, printf, sed (without -i), find (without -delete
+    or -exec) or git log/show/diff/blame/status, with no output redirection
+    to a file (> or >>) except to /dev/null; 2>&1 and the like are fine.
+    Anything else counts as a write.
     """
     if parts is None:
         return False
@@ -692,15 +703,63 @@ def context_output(text):
 
 def record_violations(hit_ids):
     """Add 1 to "violations" and set "last_violation" on each rule hit."""
-    from memory import load_rules, save_rules, utc_now
+    from memory import load_rules, rules_lock, save_rules, utc_now
 
     now = utc_now()
-    rules = load_rules()
-    for rule in rules:
-        if rule.get("id") in hit_ids:
-            rule["violations"] = (rule.get("violations") or 0) + 1
-            rule["last_violation"] = now
-    save_rules(rules)
+    # Under the lock: without it, two blocks at once could lose a count, or
+    # save an old copy over an exception just marked used.
+    with rules_lock():
+        rules = load_rules()
+        for rule in rules:
+            if rule.get("id") in hit_ids:
+                rule["violations"] = (rule.get("violations") or 0) + 1
+                rule["last_violation"] = now
+        save_rules(rules)
+
+
+def use_exceptions(hits, target):
+    """Use one allow-once exception for each rule that blocks this call.
+
+    Returns [(rule, exception)] when every rule has a valid exception
+    (unused, less than 30 minutes old): they are marked used, with the
+    time and what they let through, and saved. Returns None when some rule
+    has none: nothing is used up, so a blocked call wastes no exception.
+    The rules are read and saved under a lock, so two calls at the same
+    time cannot both use the same exception. Errors are raised: if the
+    exception cannot be marked used, the call must stay blocked.
+    """
+    from memory import load_rules, rules_lock, save_rules, utc_now, valid_exception
+    from redact import redact
+
+    with rules_lock():
+        rules = load_rules()
+        by_id = {r.get("id"): r for r in rules if isinstance(r, dict)}
+        chosen = []
+        for hit in hits:
+            rule = by_id.get(hit.get("id"))
+            if not rule or rule.get("status") != "active":
+                return None
+            exception = valid_exception(rule)
+            if exception is None:
+                return None
+            chosen.append((rule, exception))
+        now = utc_now()
+        for _, exception in chosen:
+            exception["used"] = True
+            exception["used_at"] = now
+            exception["used_on"] = redact(str(target))
+        save_rules(rules)
+    return chosen
+
+
+def format_allowed(chosen):
+    """The context line for a call let through by exceptions."""
+    return "\n".join(
+        f"Allowed once by an exception to rule {rule.get('id')}, approved by "
+        f"{exception.get('who') or 'unknown'}: '{exception.get('reason')}'. "
+        "The exception is now used up and the rule still applies."
+        for rule, exception in chosen
+    )
 
 
 def format_message(hits, tool, target, kind="file"):
@@ -735,8 +794,21 @@ def format_message(hits, tool, target, kind="file"):
         ]
     lines += ["", f"What to do instead: {instead}", ""]
     lines.append(
-        "If the person explicitly says this rule no longer applies, retire it "
-        "first and then retry:"
+        "Only the person can decide otherwise, in this conversation (a rule being "
+        "in the way is not their approval):"
+    )
+    lines.append(
+        "- They approve this one action: record their approval, then retry once "
+        "(it lets one call through, within 30 minutes):"
+    )
+    for rule in hits:
+        lines.append(
+            f'  python3 "{MEMORY_SCRIPT}" allow-once {rule.get("id")} '
+            '--reason "<the person\'s words>"'
+        )
+    lines.append(
+        "- The rule no longer applies (its condition happened, for example the "
+        "branch was merged): mark it so, then retry:"
     )
     for rule in hits:
         lines.append(
@@ -744,8 +816,13 @@ def format_message(hits, tool, target, kind="file"):
             '--reason "<what the person said>"'
         )
     lines.append(
-        "Do not work around this block (rewording the command, using another "
-        "tool, or changing the file some other way)."
+        "- The rule needs to change: supersede it, keeping who, source, paths, "
+        "expires and the type of block unless the person asks to change them."
+    )
+    lines.append(
+        "Never retire a rule and record it again to get past a block. Do not work "
+        "around this block (rewording the command, using another tool, or "
+        "changing the file some other way)."
     )
     return "\n".join(lines)
 
@@ -778,12 +855,27 @@ def main():
     except Exception:
         shown, new, path = set(), [], None
 
-    if not hits:
+    # Rules that would block, all with a valid allow-once exception: the
+    # call goes through and uses them up. If marking them used fails, the
+    # call stays blocked, or the exception could be used again.
+    allowed = []
+    if hits:
+        try:
+            allowed = use_exceptions(hits, target) or []
+        except Exception:
+            allowed = []
+
+    if not hits or allowed:
+        context = []
+        if allowed:
+            context.append(format_allowed(allowed))
         if new:
+            context.append(format_scoped(new, path))
+        if context:
             try:
                 from memory import save_shown
 
-                print(context_output(format_scoped(new, path)))
+                print(context_output("\n\n".join(context)))
                 save_shown(session, shown | {r.get("id") for r in new})
             except Exception:
                 pass

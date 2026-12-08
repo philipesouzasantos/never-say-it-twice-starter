@@ -92,6 +92,28 @@ Writing the `--enforce` regex:
 After recording it, confirm to the user that next time the action will be
 blocked.
 
+## When an action is blocked
+
+The block message names the rule. Do not work around it. What happens next
+is the person's decision, made in this conversation: a rule being in your
+way is never their approval.
+
+- **They approve this one action** ("I know about the rule, just do it"):
+  `python3 "<memory.py>" allow-once <id> --reason "<their words>"`, then
+  retry the action once. The exception lets one tool call through, within
+  30 minutes; after that the rule applies again. Use it for the action they
+  approved, nothing more.
+- **The rule no longer applies** (its condition happened, for example the
+  branch was merged): `retire <id> --reason "<what they said>"`.
+- **The rule needs to change:** `supersede <id>`, keeping `--who`,
+  `--source`, `--paths`, `--expires` and the type of block (`--enforce` or
+  `--block-edits`) unless the person asks to change them.
+- **Never** retire a rule and record it again to get past a block: a weaker
+  copy silently removes the protection.
+
+`list` shows each exception under its rule: pending until HH:MM UTC, used
+(when and on what), or expired, not used.
+
 ## 4. Never store secrets
 
 Never put a secret value (password, token, API key, private key, connection
@@ -162,3 +184,18 @@ python3 "<memory.py>" supersede r-1a2b3c4d --rule "Use pnpm, not npm." \
 ```
 
 Then tell the user: `Saved r-5e6f7a8b: Use pnpm, not npm. npm commands will be blocked from now on.`
+
+**A blocked action the person approves once:**
+
+Your edit to `src/legacy/old.py` was blocked by rule `r-d36d94b7` (Do not
+change files in src/legacy). You told the person, and they answer:
+
+> User: "I know about the rule, just do it. It's a one-line typo fix."
+
+```bash
+python3 "<memory.py>" allow-once r-d36d94b7 \
+  --reason "I know about the rule, just do it. It's a one-line typo fix."
+```
+
+Retry the same edit once. Then tell the user: `Edited src/legacy/old.py
+under a one-time exception to r-d36d94b7; the rule still blocks further edits.`

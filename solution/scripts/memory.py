@@ -8,6 +8,8 @@ one rule per line, as JSON. Subcommands:
     list       show active rules (--all shows every rule)
     supersede  replace a rule with a new one, without deleting the old one
     retire     retire a rule and record the reason
+    allow-once let one blocked action through, approved by the person:
+               the exception is valid for 30 minutes and for one tool call
 
 Example:
     python3 memory.py add --rule "Do not touch src/legacy" \\
@@ -22,7 +24,9 @@ All text goes through redact() before it reaches the disk, so a secret
 is never stored.
 """
 import argparse
+import contextlib
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -33,9 +37,17 @@ import tempfile
 
 from redact import redact
 
+try:
+    import fcntl
+except ImportError:  # Windows: no file locks, writes are not serialised
+    fcntl = None
+
 # Types accepted by --expires (type:value). We only store them here; another
 # script in the plugin decides whether the rule has expired.
 EXPIRY_TYPES = ("branch_merged", "date", "file_missing")
+
+# How long an allow-once exception can be used after it was given.
+EXCEPTION_MINUTES = 30
 
 
 class UsageError(Exception):
@@ -148,6 +160,26 @@ def append_rule(rule):
     with open(path, "a", encoding="utf-8") as f:
         # ensure_ascii=False keeps accented characters readable in the file.
         f.write(json.dumps(rule, ensure_ascii=False) + "\n")
+
+
+@contextlib.contextmanager
+def rules_lock():
+    """Hold an exclusive lock on the rules file while reading and saving it,
+    so two hooks or commands cannot both use one exception or lose each
+    other's changes. The lock file lives in the temporary folder, not in
+    the project. Raises OSError if the lock cannot be taken."""
+    if fcntl is None:
+        yield
+        return
+    key = hashlib.sha256(os.path.realpath(rules_file()).encode()).hexdigest()[:16]
+    folder = os.path.join(tempfile.gettempdir(), "never-say-it-twice")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    with open(os.path.join(folder, f"rules-{key}.lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def save_rules(rules):
@@ -301,6 +333,51 @@ def find_rule(rules, rule_id):
 
 
 # ---------------------------------------------------------------------------
+# One-time exceptions (allow-once)
+# ---------------------------------------------------------------------------
+
+def parse_time(text):
+    """An ISO timestamp as an aware datetime, or None."""
+    try:
+        value = datetime.datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return value
+
+
+def exception_deadline(exception):
+    """When an exception stops being usable, or None if its time is unreadable."""
+    when = parse_time(exception.get("when"))
+    return when + datetime.timedelta(minutes=EXCEPTION_MINUTES) if when else None
+
+
+def valid_exception(rule, now=None):
+    """The first exception of the rule that is unused and less than
+    EXCEPTION_MINUTES old, or None."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    for exception in rule.get("exceptions") or []:
+        if not isinstance(exception, dict) or exception.get("used"):
+            continue
+        when, deadline = parse_time(exception.get("when")), exception_deadline(exception)
+        if when and deadline and when <= now < deadline:
+            return exception
+    return None
+
+
+def exception_status(exception, now=None):
+    """'pending until HH:MM UTC', 'used at T on <target>' or 'expired, not used'."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if exception.get("used"):
+        return f"used at {exception.get('used_at')} on {exception.get('used_on')}"
+    deadline = exception_deadline(exception)
+    if deadline and now < deadline:
+        return f"pending until {deadline.strftime('%H:%M')} UTC"
+    return "expired, not used"
+
+
+# ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
 
@@ -348,6 +425,11 @@ def format_rule(rule):
         lines.append(f"    superseded by: {rule['superseded_by']}")
     if rule.get("retired_reason"):
         lines.append(f"    retired: {rule['retired_reason']}")
+    for exception in rule.get("exceptions") or []:
+        lines.append(
+            f"    exception approved by {exception.get('who')}: "
+            f"'{exception.get('reason')}' ({exception_status(exception)})"
+        )
     return "\n".join(lines)
 
 
@@ -377,6 +459,27 @@ def cmd_retire(args):
     rule["retired_at"] = utc_now()
     save_rules(rules)
     print(f"{rule['id']} retired")
+
+
+def cmd_allow_once(args):
+    rules = load_rules()
+    rule = find_rule(rules, args.id)
+    if rule["status"] != "active":
+        raise UsageError(f"rule {args.id} is not active (status: {rule['status']})")
+    if not (rule.get("block_edits") or rule.get("enforce")):
+        raise UsageError(f"rule {args.id} blocks nothing, so it needs no exception")
+    exception = {
+        "reason": redact(args.reason),
+        "who": redact(git_user_name()),
+        "when": utc_now(),
+        "used": False,
+    }
+    rule.setdefault("exceptions", []).append(exception)
+    save_rules(rules)
+    print(
+        f"{rule['id']}: one action allowed, {exception_status(exception)}. "
+        "Retry it once; the rule still applies after that."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -419,14 +522,30 @@ def build_parser():
     p_ret.add_argument("id")
     p_ret.add_argument("--reason", required=True, help="why it no longer applies")
     p_ret.set_defaults(func=cmd_retire)
+
+    p_once = sub.add_parser(
+        "allow-once", help="let one blocked action through, approved by the person"
+    )
+    p_once.add_argument("id")
+    p_once.add_argument(
+        "--reason", required=True, help="the person's words approving this action"
+    )
+    p_once.set_defaults(func=cmd_allow_once)
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
-        args.func(args)
+        if args.command == "list":
+            args.func(args)
+        else:
+            with rules_lock():  # commands that change the file
+                args.func(args)
     except UsageError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    except OSError as err:  # the rules file or its lock cannot be used
         print(f"error: {err}", file=sys.stderr)
         return 1
     return 0
