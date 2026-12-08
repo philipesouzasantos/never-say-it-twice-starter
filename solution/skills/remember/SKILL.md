@@ -57,7 +57,8 @@ from the old one (`--why`, `--who`, `--paths`, `--expires`): copy them from
 
 The plugin's guard hook can stop an action before it happens. Only rules
 recorded with `--enforce` or `--block-edits` are blocked; the others are
-just shown to Claude.
+just shown to Claude: project-wide rules at session start, rules with
+`--paths` once per session, the first time work reaches those paths.
 
 - **A rule said for the first time:** record it without blocking.
 - **The user complains that a rule was broken** ("I told you", "again",

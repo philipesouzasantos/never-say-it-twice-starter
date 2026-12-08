@@ -16,9 +16,19 @@ is about to happen. Two kinds of rule can block it:
     "block_edits": true whose "paths" globs match the file being edited
     (relative to the project folder).
 
+It also shows path-scoped rules, without blocking: when a tool call
+(Read, Edit, Write, MultiEdit, NotebookEdit, Glob, Grep, or a Bash command
+that names a path) reaches the paths of an active rule, the rule is added
+to Claude's context with hookSpecificOutput.additionalContext, in the
+SessionStart format. Each rule is shown once per session: the ids shown
+are kept in a temporary file per session_id (see memory.shown_state_file).
+If that file cannot be read, the rule is shown again.
+
 To block, the hook prints the reason to stderr and exits with code 2:
 Claude Code cancels the call and shows Claude the message. Each block adds
-1 to the rule's "violations" and records "last_violation".
+1 to the rule's "violations" and records "last_violation". A blocked call
+gets no additionalContext: other new path-scoped rules for the same path
+are added to the block message instead, and all of them count as shown.
 
 Fail-open: if the rules file is missing, corrupt, or anything unexpected
 goes wrong, the hook exits 0 and the call goes ahead. A bug in the guard
@@ -41,6 +51,7 @@ SCRIPTS_DIR = os.path.join(PLUGIN_ROOT, "scripts")
 MEMORY_SCRIPT = os.path.abspath(os.path.join(SCRIPTS_DIR, "memory.py"))
 
 sys.path.insert(0, SCRIPTS_DIR)
+sys.path.insert(0, HOOKS_DIR)  # session_start.format_line
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
@@ -526,6 +537,22 @@ def executed_parts(command):
     return out
 
 
+def command_words(command, cwd):
+    """(command, tokens, parts) of a Bash command, without the plugin's own
+    memory.py calls: they are never blocked, and naming a rule's paths in
+    them is not work reaching those paths. parts is None when the command
+    has substitutions or operators the guard does not read."""
+    tokens = split_command(command)
+    parts = None if has_substitution(command) else split_parts(tokens)
+    if parts is not None:
+        others = [p for p in parts if not is_plugin_call(p, cwd)]
+        if len(others) < len(parts):
+            parts = others
+            tokens = [w for p in others for w in p]
+            command = " ; ".join(shlex.join(p) for p in others)
+    return command, tokens, parts
+
+
 def find_violations(data, rules, project):
     """Return (hits, target, kind): the active rules this tool call breaks,
     what it acts on (the command, or a project-relative path), and the kind
@@ -541,16 +568,7 @@ def find_violations(data, rules, project):
         if not isinstance(command, str) or not command:
             return [], None, None
         cwd = data.get("cwd") or project
-        tokens = split_command(command)
-        parts = None if has_substitution(command) else split_parts(tokens)
-        if parts is not None:
-            # The plugin's own memory.py calls are never blocked: leave
-            # them out and check only the rest of the command.
-            others = [p for p in parts if not is_plugin_call(p, cwd)]
-            if len(others) < len(parts):
-                parts = others
-                tokens = [w for p in others for w in p]
-                command = " ; ".join(shlex.join(p) for p in others)
+        command, tokens, parts = command_words(command, cwd)
         hits = []
         executed = executed_parts(command) if command else []
         for rule in active:
@@ -585,6 +603,87 @@ def find_violations(data, rules, project):
         return hits, rel, "file"
 
     return [], None, None  # a tool the guard does not know about
+
+
+# ---------------------------------------------------------------------------
+# Path-scoped rules: shown (not blocked) when work reaches their paths
+# ---------------------------------------------------------------------------
+
+SCOPED_TOOLS = EDIT_TOOLS + ("Read", "Glob", "Grep")
+
+
+def tool_paths(data, project):
+    """Project-relative paths a tool call works on. The project folder
+    itself is left out: it would match every rule."""
+    tool = data.get("tool_name")
+    tool_input = data.get("tool_input") or {}
+    cwd = data.get("cwd") or project
+    candidates = []
+    if tool in EDIT_TOOLS or tool == "Read":
+        candidates.append(tool_input.get("file_path") or tool_input.get("notebook_path"))
+    elif tool in ("Glob", "Grep"):
+        base = tool_input.get("path")
+        base = base if isinstance(base, str) and base else cwd
+        candidates.append(base)
+        pattern = tool_input.get("pattern" if tool == "Glob" else "glob")
+        if isinstance(pattern, str) and glob_prefix(pattern):
+            candidates.append(os.path.join(base, glob_prefix(pattern)))
+    paths = []
+    for path in candidates:
+        if not isinstance(path, str) or not path:
+            continue
+        rel = relative_to_project(os.path.expanduser(path), cwd, project)
+        if rel not in (None, "", ".") and rel not in paths:
+            paths.append(rel)
+    return paths
+
+
+def scoped_rules(data, rules, project):
+    """(rules, path): the active rules with paths that this tool call
+    reaches, and the first project-relative path that reached one."""
+    active = [
+        r for r in rules
+        if isinstance(r, dict) and r.get("status") == "active" and r.get("paths")
+    ]
+    if not active:
+        return [], None
+    tool = data.get("tool_name")
+    if tool == "Bash":
+        command = (data.get("tool_input") or {}).get("command")
+        if not isinstance(command, str) or not command:
+            return [], None
+        cwd = data.get("cwd") or project
+        _, tokens, _ = command_words(command, cwd)
+        return protected_paths_in_command(tokens, active, cwd, project)
+    if tool not in SCOPED_TOOLS:
+        return [], None
+    hits, first = [], None
+    for rel in tool_paths(data, project):
+        for rule in active:
+            if rule not in hits and protected_target(rel, rule.get("paths")):
+                hits.append(rule)
+                first = first or rel
+    return hits, first
+
+
+def format_scoped(rules, path):
+    """The context Claude gets for these rules, as the SessionStart lines."""
+    from session_start import format_line
+
+    lines = [f"Project rules for {path} (never-say-it-twice). Follow them:"]
+    lines += [format_line(r) for r in rules]
+    return "\n".join(lines)
+
+
+def context_output(text):
+    """JSON that adds text to Claude's context and decides nothing: without
+    permissionDecision the normal permission flow still applies."""
+    return json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": text,
+        }
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -662,17 +761,59 @@ def main():
         data = json.load(sys.stdin)
         if not isinstance(data, dict):
             return 0
-        hits, target, kind = find_violations(data, load_rules(), project_dir())
-        if not hits:
-            return 0
-        message = format_message(hits, data.get("tool_name"), target, kind)
+        rules, project = load_rules(), project_dir()
+        hits, target, kind = find_violations(data, rules, project)
     except Exception:
         return 0  # fail-open: a missing/corrupt file or a bug never blocks work
 
+    # Path-scoped rules this call reaches and that this session has not
+    # seen yet. Any failure here only means nothing extra is shown.
+    session = data.get("session_id")
     try:
-        record_violations({r.get("id") for r in hits})
+        from memory import load_shown
+
+        shown = load_shown(session)
+        scoped, path = scoped_rules(data, rules, project)
+        new = [r for r in scoped if r.get("id") not in shown]
+    except Exception:
+        shown, new, path = set(), [], None
+
+    if not hits:
+        if new:
+            try:
+                from memory import save_shown
+
+                print(context_output(format_scoped(new, path)))
+                save_shown(session, shown | {r.get("id") for r in new})
+            except Exception:
+                pass
+        return 0
+
+    # Blocked: the block message is all Claude sees. It already names the
+    # rules that block; other new rules for the same path are added to it,
+    # so none of them is shown twice.
+    try:
+        message = format_message(hits, data.get("tool_name"), target, kind)
+        hit_ids = {r.get("id") for r in hits}
+        others = [r for r in new if r.get("id") not in hit_ids]
+        if others:
+            from session_start import format_line
+
+            message += f"\n\nOther project rules for {path}. Follow them:\n"
+            message += "\n".join(format_line(r) for r in others)
+    except Exception:
+        return 0
+
+    try:
+        record_violations(hit_ids)
     except Exception:
         pass  # failing to count must not turn a valid block into an allow
+    try:
+        from memory import save_shown
+
+        save_shown(session, shown | hit_ids | {r.get("id") for r in others})
+    except Exception:
+        pass
 
     print(message, file=sys.stderr)
     return 2  # exit code 2 = block the tool call

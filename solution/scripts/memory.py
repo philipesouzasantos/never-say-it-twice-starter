@@ -29,6 +29,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 
 from redact import redact
 
@@ -64,6 +65,62 @@ def project_dir():
 def rules_file():
     """Full path of rules.jsonl."""
     return os.path.join(project_dir(), ".claude", "never-say-it-twice", "rules.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# Rules already shown in a session (for path-scoped rules)
+# ---------------------------------------------------------------------------
+
+def shown_state_file(session_id):
+    """Temporary file listing the rule ids already shown in a session.
+
+    None without a usable session id. Only letters, digits, - and _ of the
+    id are kept, so it can never point outside the temporary folder.
+    """
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))
+    if not safe:
+        return None
+    return os.path.join(tempfile.gettempdir(), "never-say-it-twice", safe + ".json")
+
+
+def load_shown(session_id):
+    """Ids already shown in this session. Any failure = none shown, so a
+    rule is shown again rather than never."""
+    path = shown_state_file(session_id)
+    if not path:
+        return set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            ids = json.load(f)
+        return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
+    except Exception:
+        return set()
+
+
+def save_shown(session_id, ids):
+    """Record the ids shown in this session. Failures are ignored."""
+    path = shown_state_file(session_id)
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sorted(ids), f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def clear_shown(session_id):
+    """Forget what was shown in this session (after /clear or compaction)."""
+    path = shown_state_file(session_id)
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------

@@ -11,10 +11,15 @@ Output:
   - a short instruction on how to record a new decision.
 With no active rules at all, only the instruction is printed.
 
+After /clear or compaction (source "clear" or "compact") the context is
+gone, so the list of path-scoped rules already shown in this session is
+cleared: the guard shows them again when work reaches their paths.
+
 Reading the rules is done by memory.py; this file only formats them.
 The hook never blocks a session: on any error it still prints the
 instruction and exits 0.
 """
+import json
 import os
 import sys
 
@@ -76,7 +81,19 @@ def build_output(rules):
     return "\n".join(lines)
 
 
+def forget_shown_rules(data):
+    """After /clear or compaction, forget which scoped rules were shown."""
+    from memory import clear_shown
+
+    if isinstance(data, dict) and data.get("source") in ("clear", "compact"):
+        clear_shown(data.get("session_id"))
+
+
 def main():
+    try:
+        forget_shown_rules(json.load(sys.stdin))
+    except Exception:
+        pass  # no or bad input: nothing to clear
     try:
         from memory import load_rules
         rules = load_rules()

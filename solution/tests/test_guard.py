@@ -21,8 +21,11 @@ class GuardTestCase(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.project = os.path.realpath(self.folder.name)
+        self.tmp = os.path.join(self.project, "tmp")
+        os.makedirs(self.tmp)
         self.env = dict(
-            os.environ, CLAUDE_PROJECT_DIR=self.project, CLAUDE_PLUGIN_ROOT=PLUGIN_ROOT
+            os.environ, CLAUDE_PROJECT_DIR=self.project, CLAUDE_PLUGIN_ROOT=PLUGIN_ROOT,
+            TMPDIR=self.tmp,  # the shown-rules state goes here, not in the real /tmp
         )
         self.rules_path = os.path.join(
             self.project, ".claude", "never-say-it-twice", "rules.jsonl"
@@ -432,6 +435,166 @@ class TestMessageAndCounting(GuardTestCase):
         self.assertIn(second, err)
         rules = self.read_rules()
         self.assertEqual((rules[first]["violations"], rules[second]["violations"]), (1, 1))
+
+
+class TestScopedRules(GuardTestCase):
+    """Rules with paths are shown, without blocking, the first time in a
+    session that work reaches their paths."""
+
+    session = "session-1"
+
+    def setUp(self):
+        super().setUp()
+        self.legacy_id = self.add_legacy_rule()
+
+    def run_hook(self, tool, session=None, **tool_input):
+        """Run the hook; return (exit code, stdout, stderr)."""
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": session or self.session,
+            "cwd": self.project,
+            "tool_name": tool,
+            "tool_input": tool_input,
+        }
+        result = subprocess.run(
+            [sys.executable, HOOK], input=json.dumps(payload),
+            capture_output=True, text=True, env=self.env,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def context(self, tool, session=None, **tool_input):
+        """The additionalContext injected, or None if nothing was printed."""
+        code, out, err = self.run_hook(tool, session, **tool_input)
+        self.assertEqual((code, err), (0, ""))
+        if not out.strip():
+            return None
+        output = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "PreToolUse")
+        self.assertNotIn("permissionDecision", output)  # never skips the permission flow
+        return output["additionalContext"]
+
+    def add_style_rule(self):
+        return self.memory(
+            "add", "--rule", "Use tabs in src/legacy", "--why", "the old linter",
+            "--who", "Bruno", "--paths", "src/legacy/**",
+        )
+
+    def test_reading_a_scoped_file_shows_the_rule(self):
+        text = self.context("Read", file_path=self.legacy_file())
+        self.assertIn("Project rules for src/legacy/old.py", text)
+        self.assertIn("Do not touch src/legacy. Why: it is being rewritten.", text)
+        self.assertIn(f"(Ana, ", text)
+        self.assertIn(f"[{self.legacy_id}]", text)
+
+    def test_reading_another_file_shows_nothing(self):
+        self.assertIsNone(self.context("Read", file_path=os.path.join(self.project, "src", "app.py")))
+
+    def test_each_rule_is_shown_once_per_session(self):
+        self.assertIsNotNone(self.context("Read", file_path=self.legacy_file()))
+        self.assertIsNone(self.context("Read", file_path=self.legacy_file()))
+        self.assertIsNone(self.context("Grep", pattern="x", path="src/legacy"))
+        self.assertIsNotNone(self.context("Read", session="session-2", file_path=self.legacy_file()))
+
+    def test_retired_and_superseded_rules_never_show(self):
+        style_id = self.add_style_rule()
+        self.memory("retire", self.legacy_id, "--reason", "rewritten")
+        self.memory("supersede", style_id, "--rule", "Use spaces in src/legacy",
+                    "--why", "new linter", "--paths", "src/legacy/**")
+        text = self.context("Read", file_path=self.legacy_file())
+        self.assertIn("Use spaces", text)
+        self.assertNotIn(self.legacy_id, text)
+        self.assertNotIn(style_id, text)
+
+    def test_every_tool_that_reaches_the_path_shows_it(self):
+        for i, (tool, tool_input) in enumerate((
+            ("Read", {"file_path": "src/legacy/old.py"}),
+            ("Write", {"file_path": "src/legacy/new.py", "content": "x"}),
+            ("Edit", {"file_path": self.legacy_file(), "old_string": "a", "new_string": "b"}),
+            ("NotebookEdit", {"notebook_path": "src/legacy/n.ipynb", "new_source": "x"}),
+            ("Glob", {"pattern": "src/legacy/**/*.py"}),
+            ("Glob", {"pattern": "*.py", "path": "src/legacy"}),
+            ("Grep", {"pattern": "TODO", "path": "src"}),
+            ("Grep", {"pattern": "TODO", "glob": "src/legacy/*.py"}),
+            ("Bash", {"command": "cat src/legacy/old.py"}),
+        )):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                code, out, err = self.run_hook(tool, session=f"s{i}", **tool_input)
+                if tool in ("Write", "Edit", "NotebookEdit"):
+                    self.assertEqual(code, 2)  # blocked: the block message is enough
+                    self.assertEqual(out, "")
+                else:
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertIn(self.legacy_id, out)
+
+    def test_work_elsewhere_shows_nothing(self):
+        for tool, tool_input in (
+            ("Glob", {"pattern": "**/*.py"}),  # the whole project: too broad
+            ("Grep", {"pattern": "legacy"}),
+            ("Grep", {"pattern": "x", "path": "src/app"}),
+            ("Bash", {"command": "ls src/app && echo src/legacy-notes"}),
+            ("Read", {"file_path": "/etc/hosts"}),
+            ("WebFetch", {"url": "https://example.com/src/legacy"}),
+        ):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                self.assertIsNone(self.context(tool, **tool_input))
+
+    def test_the_plugin_naming_the_path_is_not_work_there(self):
+        command = f'python3 "{MEMORY}" add --rule r --why w --paths "src/legacy/**"'
+        self.assertIsNone(self.context("Bash", command=command))
+
+    def test_a_block_does_not_show_the_rule_again(self):
+        style_id = self.add_style_rule()
+        code, out, err = self.run_hook("Bash", command="rm src/legacy/old.py")
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err.count(f"[{self.legacy_id}]"), 1)
+        self.assertIn("Other project rules for src/legacy/old.py", err)
+        self.assertIn(f"Use tabs in src/legacy. Why: the old linter. (Bruno, ", err)
+        self.assertIn(f"[{style_id}]", err)
+        # Both were seen in the block message: a later read shows nothing.
+        self.assertIsNone(self.context("Read", file_path=self.legacy_file()))
+
+    def test_a_block_after_the_rule_was_shown_adds_nothing(self):
+        style_id = self.add_style_rule()
+        self.assertIn(style_id, self.context("Read", file_path=self.legacy_file()))
+        _, _, err = self.run_hook("Edit", file_path=self.legacy_file())
+        self.assertIn(f"[{self.legacy_id}]", err)  # the block always names its rule
+        self.assertNotIn("Other project rules", err)
+
+    def state_file(self):
+        return os.path.join(self.tmp, "never-say-it-twice", self.session + ".json")
+
+    def test_a_broken_state_file_shows_the_rule_again(self):
+        self.context("Read", file_path=self.legacy_file())
+        with open(self.state_file(), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertIsNotNone(self.context("Read", file_path=self.legacy_file()))
+
+    def test_an_unwritable_state_shows_the_rule_every_time(self):
+        with open(os.path.join(self.tmp, "never-say-it-twice"), "w") as f:
+            f.write("a file where the folder should be")
+        self.assertIsNotNone(self.context("Read", file_path=self.legacy_file()))
+        self.assertIsNotNone(self.context("Read", file_path=self.legacy_file()))
+
+    def test_no_session_id_shows_the_rule_every_time(self):
+        for _ in range(2):
+            code, out, _ = self.run_hook("Read", session="../../", file_path=self.legacy_file())
+            self.assertEqual(code, 0)
+            self.assertIn(self.legacy_id, out)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "never-say-it-twice")))
+
+    def test_session_start_after_compact_or_clear_shows_rules_again(self):
+        session_start = os.path.join(PLUGIN_ROOT, "hooks", "session_start.py")
+        for source, again in (("resume", False), ("startup", False),
+                              ("compact", True), ("clear", True)):
+            with self.subTest(source=source):
+                self.context("Read", file_path=self.legacy_file())  # shown at most once here
+                subprocess.run(
+                    [sys.executable, session_start], capture_output=True, text=True,
+                    input=json.dumps({"session_id": self.session, "source": source}),
+                    env=self.env, check=True,
+                )
+                shown = self.context("Read", file_path=self.legacy_file())
+                self.assertEqual(shown is not None, again)
 
 
 if __name__ == "__main__":

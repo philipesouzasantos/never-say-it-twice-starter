@@ -1,5 +1,5 @@
 {
-  "description": "Shows the project's agreed rules at session start, nudges Claude to record decisions the user states, and blocks commands and edits that break a rule marked for enforcement (--enforce / --block-edits).",
+  "description": "Shows the project's agreed rules at session start, nudges Claude to record decisions the user states, shows path-scoped rules once per session when work reaches their paths, and blocks commands and edits that break a rule marked for enforcement (--enforce / --block-edits).",
   "hooks": {
     "SessionStart": [
       {
@@ -25,7 +25,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Glob|Grep",
         "hooks": [
           {
             "type": "command",
