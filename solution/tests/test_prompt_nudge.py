@@ -15,7 +15,7 @@ HOOK = os.path.join(HOOKS, "prompt_nudge.py")
 MEMORY = os.path.join(PLUGIN_ROOT, "scripts", "memory.py")
 sys.path.insert(0, HOOKS)
 
-from prompt_nudge import find_decision_phrase  # noqa: E402
+from prompt_nudge import find_decision_phrase, find_repeat_phrase  # noqa: E402
 
 
 class TestDetector(unittest.TestCase):
@@ -86,6 +86,44 @@ class TestDetector(unittest.TestCase):
         self.assertIsNone(find_decision_phrase(42))
 
 
+class TestRepeatDetector(unittest.TestCase):
+
+    def test_every_repeat_phrase_is_detected(self):
+        for prompt in (
+            "You used npm again",
+            "I told you to use pnpm",
+            "I already said tests go in tests/",
+            "I said not to touch src/legacy",
+            "How many times do I have to say it?",
+            "you keep editing the generated files",
+            "Stop doing that",
+            "why are you still doing this?",
+        ):
+            self.assertIsNotNone(find_repeat_phrase(prompt), prompt)
+
+    def test_case_insensitive(self):
+        self.assertEqual(find_repeat_phrase("I TOLD YOU so"), "I TOLD YOU")
+        self.assertEqual(find_repeat_phrase("Again?!"), "Again")
+
+    def test_whole_words_only(self):
+        for prompt in (
+            "against the main branch",
+            "the bookkeeping module",
+            "the gatekeeper service",
+        ):
+            self.assertIsNone(find_repeat_phrase(prompt), prompt)
+
+    def test_decisions_and_tasks_are_not_repeats(self):
+        for prompt in (
+            "From now on use pnpm",
+            "we agreed on 2-space indents",
+            "run the tests",
+            "",
+            None,
+        ):
+            self.assertIsNone(find_repeat_phrase(prompt), prompt)
+
+
 class TestHookProcess(unittest.TestCase):
     """The hook run as Claude Code runs it."""
 
@@ -112,6 +150,17 @@ class TestHookProcess(unittest.TestCase):
         lines = self.run_hook(json.dumps({"prompt": prompt})).strip().splitlines()
         self.assertLessEqual(len(lines), 3)
         self.assertLess(len(lines[0]), 120)
+
+    def test_repeat_prints_blocking_reminder(self):
+        out = self.run_hook(json.dumps({"prompt": "I told you, never use npm"}))
+        lines = out.strip().splitlines()
+        self.assertLessEqual(len(lines), 3)
+        self.assertIn("repeating a rule that was broken", lines[0])
+        self.assertIn('"I told you"', lines[0])  # repeat wins over "never"
+        self.assertIn(f'python3 "{MEMORY}" list', out)
+        for text in ("supersede <id>", "CLAUDE.md", "--source", "--enforce",
+                     "--block-edits", "--paths", "next time the action will be blocked"):
+            self.assertIn(text, out)
 
     def test_task_prints_nothing(self):
         self.assertEqual(self.run_hook(json.dumps({"prompt": "run the tests"})), "")

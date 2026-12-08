@@ -1,6 +1,6 @@
 ---
 name: remember
-description: Record a project rule so it is never said twice. Use whenever the user makes a decision in passing ("we use pnpm here"), sets a convention, explains the reason behind a habit, asks for something to be left alone until a condition ("don't touch src/legacy until the redesign merges"), or corrects Claude ("no, we don't do it that way"). Saves the rule, why, who and when with the plugin's memory.py, so every later session starts with it.
+description: Record a project rule so it is never said twice. Use whenever the user makes a decision in passing ("we use pnpm here"), sets a convention, explains the reason behind a habit, asks for something to be left alone until a condition ("don't touch src/legacy until the redesign merges"), corrects Claude ("no, we don't do it that way"), or complains that a rule was broken again ("I told you...", "you keep..."), which means recording it with blocking. Saves the rule, why, who and when with the plugin's memory.py, so every later session starts with it.
 ---
 
 # Remember a project rule
@@ -35,6 +35,8 @@ If you are unsure whether something is durable, ask in one short question.
 | `--source` | The user's original sentence, word for word. |
 | `--paths` | Comma-separated globs, only when the rule is about specific folders or files: `"src/legacy/**"`. Leave it out for a project-wide rule. |
 | `--expires` | Only when there is an end condition. "until the redesign merges" → `branch_merged:<branch>`; "until Friday" → `date:YYYY-MM-DD` (work out the real date from today's date); "until we delete old_api.py" → `file_missing:old_api.py`. |
+| `--enforce` | Only when the rule must be blocked (see "When to block"): a regex of Bash commands to block, e.g. `'\bnpm\b'`. |
+| `--block-edits` | Only when the rule must be blocked and is about files: blocks edits to the rule's `--paths` (it needs `--paths`). |
 
 ## 3. Before adding: check for an existing rule
 
@@ -46,6 +48,41 @@ Always run `python3 "<memory.py>" list` first.
   active rules that contradict each other.
 - If the new rule is only a duplicate of an existing one, do not add it again.
 - Otherwise use `add`.
+
+`supersede` creates a fresh rule, so repeat every field you want to keep
+from the old one (`--why`, `--who`, `--paths`, `--expires`): copy them from
+`list`.
+
+## When to block
+
+The plugin's guard hook can stop an action before it happens. Only rules
+recorded with `--enforce` or `--block-edits` are blocked; the others are
+just shown to Claude.
+
+- **A rule said for the first time:** record it without blocking.
+- **The user complains that a rule was broken** ("I told you", "again",
+  "you keep...", "how many times"), **or says something must never happen:**
+  record it with blocking.
+  - If it is already in the rules (check with `list`), `supersede` it with
+    the same fields plus the blocking flag.
+  - If it is written only in CLAUDE.md, `add` it with the blocking flag and
+    `--source` quoting that CLAUDE.md line.
+- **A command** (npm, `git push --force`, a deploy script): use
+  `--enforce '<regex>'`. The regex is searched in the whole Bash command.
+- **Files or folders:** use `--block-edits` with `--paths`.
+
+Writing the `--enforce` regex:
+
+- Put `\b` (word boundary) around the command name, so it matches only the
+  whole word: `\bnpm\b` blocks `npm install` and `cd web && npm test`, but
+  not `pnpm install`, because in `pnpm` there is no word boundary before `npm`.
+- Keep it narrow: block the exact thing the user objected to, not a whole
+  family of commands. `\bgit\s+push\s+(-f|--force)\b` blocks force pushes,
+  not every push.
+- Wrap it in single quotes in the shell, so `\b` reaches `memory.py` unchanged.
+
+After recording it, confirm to the user that next time the action will be
+blocked.
 
 ## 4. Never store secrets
 
@@ -93,3 +130,27 @@ python3 "<memory.py>" supersede r-5e6f7a8b --rule "Indent with 2 spaces." \
   --why "reason not given" \
   --source "No, indent with 2 spaces, not 4."
 ```
+
+**Escalation: a rule broken again becomes a block:**
+
+> User: "You ran npm again! I told you we use pnpm here."
+
+`list` shows the rule, with no "blocks commands matching" line:
+
+```
+[r-1a2b3c4d] Use pnpm, not npm.
+    why:     The lockfile is pnpm's.
+    who:     Philipe, at 2026-12-07T14:00:00+00:00
+    where:   global
+```
+
+Supersede it with the same fields plus `--enforce`:
+
+```bash
+python3 "<memory.py>" supersede r-1a2b3c4d --rule "Use pnpm, not npm." \
+  --why "The lockfile is pnpm's." --who "Philipe" \
+  --enforce '\bnpm\b' \
+  --source "You ran npm again! I told you we use pnpm here."
+```
+
+Then tell the user: `Saved r-5e6f7a8b: Use pnpm, not npm. npm commands will be blocked from now on.`
