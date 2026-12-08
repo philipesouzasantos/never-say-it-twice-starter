@@ -5,7 +5,11 @@ Claude Code sends, on standard input, a JSON describing the tool call that
 is about to happen. Two kinds of rule can block it:
 
   - Bash: an active rule with "enforce" (a regex) whose regex matches the
-    command.
+    command. Also, an active rule with "block_edits": true when a word of
+    the command (a relative or absolute path inside the project, or a glob)
+    names a protected path, unless the command is read-only (see
+    is_read_only): sed -i, >, rm, mv and so on must not get around the
+    rule that Edit and Write already follow.
   - Edit, Write, MultiEdit, NotebookEdit: an active rule with
     "block_edits": true whose "paths" globs match the file being edited
     (relative to the project folder).
@@ -20,9 +24,11 @@ must never stop the work.
 
 Reading, matching and saving rules is done with memory.py's functions.
 """
+import glob
 import json
 import os
 import re
+import shlex
 import sys
 
 HOOKS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,6 +41,21 @@ MEMORY_SCRIPT = os.path.abspath(os.path.join(SCRIPTS_DIR, "memory.py"))
 sys.path.insert(0, SCRIPTS_DIR)
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+# Bash: the only programs that count as read-only. Anything else is a write.
+READ_ONLY_PROGRAMS = {
+    "cat", "less", "head", "tail", "grep", "rg", "ls", "wc", "diff", "file",
+    "stat", "sed", "find", "git",
+}
+READ_ONLY_GIT = {"log", "show", "diff", "blame", "status"}
+# find actions that delete, run commands or write files.
+FIND_WRITE_ACTIONS = {
+    "-delete", "-exec", "-execdir", "-ok", "-okdir",
+    "-fprint", "-fprint0", "-fprintf", "-fls",
+}
+SEPARATORS = {"|", "||", "&&", ";", "&", "|&", ";;", "\n"}
+GLOB_CHARS = "*?["
+MAX_GLOB_MATCHES = 5000
 
 
 # ---------------------------------------------------------------------------
@@ -57,9 +78,230 @@ def relative_to_project(file_path, cwd, project):
     return rel.replace(os.sep, "/")
 
 
+# ---------------------------------------------------------------------------
+# Bash: protected paths named in a command
+# ---------------------------------------------------------------------------
+
+def split_command(command):
+    """Shell words of the command, with ; | & < > ( ) as their own tokens.
+
+    Quotes are removed ('s/1/2/' becomes s/1/2/). If the command cannot be
+    parsed (an unclosed quote), it falls back to splitting on whitespace.
+    """
+    command = command.replace("\n", " ; ")
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return command.split()
+
+
+def has_substitution(command):
+    """True if the command runs a command inside another: $(...) or `...`
+    outside single quotes, where the shell would run it."""
+    quote = None
+    i = 0
+    while i < len(command):
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif c == "\\":
+            i += 1  # the next character is escaped
+        elif c == "'" and quote is None:
+            quote = "'"
+        elif c == '"':
+            quote = None if quote == '"' else '"'
+        elif c == "`" or command.startswith("$(", i):
+            return True
+        i += 1
+    return False
+
+
+def split_parts(tokens):
+    """The parts of a command, split on |, &&, || and ;.
+
+    Each part is a list of its words and redirection operators. None if the
+    command has subshells or operators the guard does not read, so that it
+    is never treated as read-only or as a plugin call.
+    """
+    parts, current = [], []
+    for token in tokens:
+        if token in SEPARATORS:
+            parts.append(current)
+            current = []
+        elif token and set(token) <= set("<>&|;()"):
+            if token in ("(", ")") or "|" in token or ";" in token:
+                return None
+            current.append(token)  # <, >, >>, &>, >&
+        else:
+            current.append(token)
+    parts.append(current)
+    return [p for p in parts if p]
+
+
+def writes_output(words):
+    """True if the part redirects output to anything but /dev/null."""
+    for i, word in enumerate(words):
+        if word and set(word) <= set("<>&") and ">" in word:
+            target = words[i + 1] if i + 1 < len(words) else ""
+            if target != "/dev/null":
+                return True
+    return False
+
+
+def resolve(word, cwd):
+    """A word as an absolute, real path ($VARS and ~ expanded)."""
+    word = os.path.expanduser(os.path.expandvars(word))
+    if not os.path.isabs(word):
+        word = os.path.join(cwd or os.getcwd(), word)
+    return os.path.realpath(word)
+
+
+def is_plugin_call(words, cwd):
+    """True if the part runs this plugin's own memory.py.
+
+    The plugin must never be blocked by its own guard: adding, superseding
+    or retiring a rule names the protected paths, and the block message
+    itself tells Claude to run "memory.py retire". Output redirection to a
+    file still counts as a write.
+    """
+    if writes_output(words):
+        return False
+    words = list(words)
+    while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        words.pop(0)  # VAR=value before the program
+    if not words:
+        return False
+    script = os.path.realpath(MEMORY_SCRIPT)
+    if resolve(words[0], cwd) == script:
+        return True
+    if not re.match(r"^python(\d+(\.\d+)*)?$", os.path.basename(words[0])):
+        return False
+    for word in words[1:]:
+        if word in ("-c", "-m"):
+            return False  # runs code or a module, not the script
+        if word.startswith("-"):
+            continue  # an interpreter option, such as -I
+        return resolve(word, cwd) == script
+    return False
+
+
+def sed_edits_in_place(words):
+    """True if sed is asked to change files: -i, -i.bak, -Ei, --in-place."""
+    for word in words[1:]:
+        if word == "--in-place" or word.startswith("--in-place="):
+            return True
+        if word.startswith("-") and not word.startswith("--") and "i" in word[1:]:
+            return True
+    return False
+
+
+def is_read_only(parts):
+    """True only if every part of the command is on the read-only list.
+
+    Each part must start with cat, less, head, tail, grep, rg, ls, wc,
+    diff, file, stat, sed (without -i), find (without -delete or -exec) or
+    git log/show/diff/blame/status, with no output redirection (> or >>)
+    except to /dev/null. Anything else counts as a write.
+    """
+    if parts is None:
+        return False
+    for words in parts:
+        if writes_output(words):
+            return False
+        program = os.path.basename(words[0])
+        if program not in READ_ONLY_PROGRAMS:
+            return False
+        if program == "find" and any(w in FIND_WRITE_ACTIONS for w in words[1:]):
+            return False
+        if program == "sed" and sed_edits_in_place(words):
+            return False
+        if program == "git":
+            if len(words) < 2 or words[1] not in READ_ONLY_GIT:
+                return False
+            if any(w == "--output" or w.startswith("--output=") for w in words):
+                return False  # git diff/log --output writes a file
+    return True
+
+
+def glob_prefix(pattern):
+    """The literal folder part of a glob, before its first wildcard."""
+    pattern = pattern.strip().replace("\\", "/")
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    cut = min([pattern.find(c) for c in GLOB_CHARS if c in pattern] or [len(pattern)])
+    head = pattern[:cut]
+    return head if cut == len(pattern) else head.rsplit("/", 1)[0] if "/" in head else ""
+
+
+def candidate_paths(word):
+    """The parts of a word that could be a path: the word itself, what
+    follows "=" in --option=path or VAR=path, and the pieces of a longer
+    word, such as the path in "$(rm dir/file)" or python -c 'open("dir/file")'."""
+    paths = [word]
+    if "=" in word:
+        paths.append(word.split("=", 1)[1])
+    pieces = [p for p in re.split(r"[\s'\"(),;`$={}\[\]]+", word) if p]
+    if len(pieces) > 1:
+        paths += pieces
+    return [os.path.expanduser(p) for p in dict.fromkeys(paths) if p]
+
+
+def protected_target(rel, globs):
+    """True if a project-relative path is protected by these globs: it
+    matches one, is inside a protected folder, or is a folder that holds
+    protected files (rm -rf src would remove src/legacy)."""
+    from memory import path_matches
+
+    if rel in ("", "."):
+        return False  # the project itself: too broad to mean "these files"
+    if path_matches(rel, globs):
+        return True
+    for g in globs or []:
+        prefix = glob_prefix(g)
+        if prefix and (prefix + "/").startswith(rel + "/"):
+            return True
+    return False
+
+
+def protected_paths_in_command(tokens, rules, cwd, project):
+    """Rules whose protected paths a command names, and the first path named.
+
+    A word counts if it is a path inside the project (relative to cwd, or
+    absolute) that is protected, or a glob that matches a protected file on
+    disk, as the shell would expand it.
+    """
+    hits, first = [], None
+    base = cwd or project
+    for token in tokens:
+        if not token or set(token) <= set("<>&|;()"):
+            continue
+        for word in candidate_paths(token):
+            rels = []
+            if any(c in word for c in GLOB_CHARS):
+                pattern = word if os.path.isabs(word) else os.path.join(base, word)
+                for i, match in enumerate(glob.iglob(pattern, recursive=True)):
+                    if i >= MAX_GLOB_MATCHES:
+                        break
+                    rels.append(relative_to_project(match, base, project))
+            rels.append(relative_to_project(word, base, project))
+            for rel in rels:
+                if rel is None:
+                    continue
+                for rule in rules:
+                    if protected_target(rel, rule.get("paths")):
+                        if rule not in hits:
+                            hits.append(rule)
+                        first = first or rel
+    return hits, first
+
+
 def find_violations(data, rules, project):
-    """Return (hits, target): the active rules this tool call breaks, and
-    what it acts on (the command, or the file's project-relative path)."""
+    """Return (hits, target, kind): the active rules this tool call breaks,
+    what it acts on (the command, or a project-relative path), and the kind
+    of block: "command" (an enforce regex) or "file" (a protected path)."""
     from memory import path_matches
 
     tool = data.get("tool_name")
@@ -69,33 +311,51 @@ def find_violations(data, rules, project):
     if tool == "Bash":
         command = tool_input.get("command")
         if not isinstance(command, str) or not command:
-            return [], None
+            return [], None, None
+        cwd = data.get("cwd") or project
+        tokens = split_command(command)
+        parts = None if has_substitution(command) else split_parts(tokens)
+        if parts is not None:
+            # The plugin's own memory.py calls are never blocked: leave
+            # them out and check only the rest of the command.
+            others = [p for p in parts if not is_plugin_call(p, cwd)]
+            if len(others) < len(parts):
+                parts = others
+                tokens = [w for p in others for w in p]
+                command = " ; ".join(shlex.join(p) for p in others)
         hits = []
         for rule in active:
             pattern = rule.get("enforce")
-            if not pattern:
+            if not pattern or not command:
                 continue
             try:
                 if re.search(pattern, command):
                     hits.append(rule)
             except re.error:
                 continue  # a broken regex skips only its own rule
-        return hits, command
+
+        guarded = [r for r in active if r.get("block_edits") and r.get("paths")]
+        if guarded and tokens:
+            path_hits, path = protected_paths_in_command(tokens, guarded, cwd, project)
+            if path_hits and not is_read_only(parts):
+                hits += [r for r in path_hits if r not in hits]
+                return hits, path, "file"
+        return hits, tool_input.get("command"), "command"
 
     if tool in EDIT_TOOLS:
         file_path = tool_input.get("file_path") or tool_input.get("notebook_path")
         if not isinstance(file_path, str) or not file_path:
-            return [], None
+            return [], None, None
         rel = relative_to_project(file_path, data.get("cwd"), project)
         if rel is None:
-            return [], None  # outside the project: not ours to guard
+            return [], None, None  # outside the project: not ours to guard
         hits = [
             r for r in active
             if r.get("block_edits") and path_matches(rel, r.get("paths"))
         ]
-        return hits, rel
+        return hits, rel, "file"
 
-    return [], None  # a tool the guard does not know about
+    return [], None, None  # a tool the guard does not know about
 
 
 # ---------------------------------------------------------------------------
@@ -115,9 +375,9 @@ def record_violations(hit_ids):
     save_rules(rules)
 
 
-def format_message(hits, tool, target):
+def format_message(hits, tool, target, kind="file"):
     """The text Claude sees when a call is blocked."""
-    if tool == "Bash":
+    if kind == "command":
         action = "This command was blocked"
         instead = (
             "Do the task in a way that follows the rule (for example, use the tool "
@@ -125,10 +385,15 @@ def format_message(hits, tool, target):
             "the rule, stop and ask the person."
         )
     else:
-        action = f"This edit to {target} was blocked"
+        if tool == "Bash":
+            action = f"This command changes {target} and was blocked"
+        else:
+            action = f"This edit to {target} was blocked"
         instead = (
-            f"Leave {target} unchanged. If the task really needs this file changed, "
-            "stop and ask the person."
+            f"Leave {target} unchanged. Changing these files by any route breaks "
+            "the rule: the Edit or Write tools, or Bash (sed -i, > or >>, rm, mv, "
+            "cp, scripts...). Reading them is fine (cat, grep, git log...). "
+            "If the task really needs this file changed, stop and ask the person."
         )
 
     lines = [f"{action} by a project rule (never-say-it-twice)."]
@@ -168,10 +433,10 @@ def main():
         data = json.load(sys.stdin)
         if not isinstance(data, dict):
             return 0
-        hits, target = find_violations(data, load_rules(), project_dir())
+        hits, target, kind = find_violations(data, load_rules(), project_dir())
         if not hits:
             return 0
-        message = format_message(hits, data.get("tool_name"), target)
+        message = format_message(hits, data.get("tool_name"), target, kind)
     except Exception:
         return 0  # fail-open: a missing/corrupt file or a bug never blocks work
 

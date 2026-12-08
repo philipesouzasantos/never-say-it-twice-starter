@@ -136,6 +136,185 @@ class TestEdits(GuardTestCase):
         self.assertEqual(self.guard("Edit", file_path=self.legacy_file())[0], 0)
 
 
+class TestBashOnProtectedPaths(GuardTestCase):
+    """block_edits rules also cover Bash: writing is blocked, reading is not."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_legacy_rule()
+        os.makedirs(os.path.dirname(self.legacy_file()))
+        with open(self.legacy_file(), "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+
+    def assertBlocked(self, command):
+        code, err = self.guard("Bash", command=command)
+        self.assertEqual(code, 2, f"not blocked: {command}")
+        return err
+
+    def assertAllowed(self, command):
+        code, err = self.guard("Bash", command=command)
+        self.assertEqual((code, err), (0, ""), f"blocked: {command}")
+
+    def test_writes_are_blocked(self):
+        for command in (
+            "sed -i 's/1/2/' src/legacy/old.py",
+            "echo x > src/legacy/old.py",
+            "echo x >> src/legacy/old.py",
+            "rm src/legacy/old.py",
+            "mv src/legacy/old.py /tmp/",
+            "rm -rf src/legacy",
+            "rm -rf src",
+            "cat src/legacy/old.py | tee src/legacy/old.py",
+            "ls && sed -i 's/1/2/' src/legacy/old.py",
+            "find src/legacy -name '*.py' -delete",
+            "find src/legacy -exec rm {} ;",
+            "grep x src/legacy/old.py > out.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertBlocked(command)
+
+    def test_absolute_paths_and_globs_are_blocked(self):
+        for command in (
+            f"sed -i 's/1/2/' {self.legacy_file()}",
+            "rm src/legacy/*.py",
+            "rm src/*/old.py",
+            "sed --in-place=.bak s/1/2/ src/legacy/old.py",
+        ):
+            with self.subTest(command=command):
+                self.assertBlocked(command)
+
+    def test_reads_are_allowed(self):
+        for command in (
+            "cat src/legacy/old.py",
+            "grep x src/legacy/old.py",
+            "git log src/legacy",
+            "git diff -- src/legacy/old.py | head -5",
+            "find src/legacy -name '*.py'",
+            "ls src/legacy && wc -l src/legacy/old.py",
+            "rg x src/legacy/*.py",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_writes_elsewhere_are_allowed(self):
+        for command in (
+            "sed -i 's/1/2/' src/app.py",
+            "echo x > notes.txt",
+            "rm -rf /tmp/build",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_sed_without_in_place_is_read_only(self):
+        for command in (
+            "sed -n '1,5p' src/legacy/old.py",
+            "sed -e 's/1/2/' src/legacy/old.py | head",
+            "sed -n p src/legacy/old.py | wc -l",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+        for command in (
+            "sed -i.bak 's/1/2/' src/legacy/old.py",
+            "sed -Ei 's/1/2/' src/legacy/old.py",
+            "sed -n --in-place p src/legacy/old.py",
+            "sed -n p src/legacy/old.py > src/legacy/new.py",
+        ):
+            with self.subTest(command=command):
+                self.assertBlocked(command)
+
+    def test_redirect_to_dev_null_is_not_a_write(self):
+        for command in (
+            "grep x src/legacy/old.py 2>/dev/null",
+            "cat src/legacy/old.py >/dev/null",
+            "ls src/legacy > /dev/null 2>/dev/null && head src/legacy/old.py",
+            "grep -r x src/legacy &>/dev/null",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+        for command in (
+            "cat src/legacy/old.py 2>/dev/null > src/legacy/new.py",
+            "grep x src/app.py > src/legacy/old.py 2>/dev/null",
+            "cat src/legacy/old.py 2>&1",
+        ):
+            with self.subTest(command=command):
+                self.assertBlocked(command)
+
+    def test_message_explains_any_route_breaks_the_rule(self):
+        err = self.assertBlocked("sed -i 's/1/2/' src/legacy/old.py")
+        self.assertIn("src/legacy/old.py", err)
+        self.assertIn("Do not touch src/legacy", err)
+        self.assertIn("by any route breaks the rule", err)
+        self.assertIn("Bash", err)
+        self.assertIn("Do not work around this block", err)
+
+    def test_block_counts_a_violation(self):
+        rule_id = next(iter(self.read_rules()))
+        self.assertBlocked("rm src/legacy/old.py")
+        self.assertEqual(self.read_rules()[rule_id]["violations"], 1)
+
+    def test_corrupt_rules_file_allows(self):
+        with open(self.rules_path, "a", encoding="utf-8") as f:
+            f.write("{this is not json\n")
+        self.assertAllowed("rm src/legacy/old.py")
+
+
+class TestPluginIsNeverBlocked(GuardTestCase):
+    """The plugin's own memory.py always passes, even when it names a
+    protected path or a word an enforce regex forbids."""
+
+    def setUp(self):
+        super().setUp()
+        self.legacy_id = self.add_legacy_rule()
+        self.npm_id = self.add_npm_rule()
+
+    def assertAllowed(self, command):
+        code, err = self.guard("Bash", command=command)
+        self.assertEqual((code, err), (0, ""), f"blocked: {command}")
+
+    def assertBlocked(self, command):
+        code, err = self.guard("Bash", command=command)
+        self.assertEqual(code, 2, f"not blocked: {command}")
+
+    def test_memory_commands_pass(self):
+        for command in (
+            f'python3 "{MEMORY}" add --rule "Leave old code" --why "redesign" '
+            '--paths "src/legacy/**" --block-edits',
+            f'python3 "{MEMORY}" supersede {self.legacy_id} --rule "Never touch '
+            'src/legacy" --why "x" --paths src/legacy --block-edits',
+            f'python3 "{MEMORY}" retire {self.legacy_id} --reason "src/legacy was removed"',
+            f'python3 "{MEMORY}" add --rule "Use pnpm, not npm" --why "lockfile" '
+            r'--enforce "\bnpm\b"',
+            f'python3 -I {MEMORY} retire {self.npm_id} --reason "we use npm again"',
+            f'CLAUDE_PROJECT_DIR=. python3 "{MEMORY}" list --all 2>/dev/null',
+            f'"{MEMORY}" retire {self.legacy_id} --reason "src/legacy is gone"',
+            f'python3 "$CLAUDE_PLUGIN_ROOT/scripts/memory.py" retire {self.npm_id} '
+            '--reason "npm is fine"',
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_the_message_retire_command_passes(self):
+        _, err = self.guard("Bash", command="rm src/legacy/old.py")
+        retire = next(l.strip() for l in err.splitlines() if " retire " in l)
+        retire = retire.replace("<what the person said>", "src/legacy was merged")
+        self.assertAllowed(retire)
+
+    def test_the_rest_of_the_command_is_still_checked(self):
+        for command in (
+            f'python3 "{MEMORY}" list && rm -rf src/legacy',
+            f'python3 "{MEMORY}" list; npm install',
+            f'python3 "{MEMORY}" list > src/legacy/rules.txt',
+            f'python3 "{MEMORY}" retire {self.legacy_id} --reason "$(rm -rf src/legacy)"',
+            "python3 other/memory.py add --paths src/legacy/** ; rm src/legacy/old.py",
+            "python3 -c 'open(\"src/legacy/old.py\", \"w\")'",
+        ):
+            with self.subTest(command=command):
+                self.assertBlocked(command)
+
+    def test_another_memory_py_is_not_the_plugin(self):
+        self.assertBlocked("python3 tools/memory.py add --paths src/legacy/**")
+
+
 class TestInactiveAndBroken(GuardTestCase):
 
     def test_superseded_and_retired_rules_block_nothing(self):
